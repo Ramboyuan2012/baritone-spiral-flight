@@ -9,6 +9,7 @@
 > - **Download:** [release/baritone-26.3-spiral-fabric.jar](release/baritone-26.3-spiral-fabric.jar)
 > - **Usage and parameters:** [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md)
 > - **Auto-explore update:** `#autospiral <outerRadiusChunks> [spacingChunks] [Y] [speed] [cw|ccw]` reads Xaero's World Map surface files in a background thread. It scans all 16x16 chunks in the target square in unit-square-spiral order. For the next 125 scanned chunks, if more than 75% are not mapped by Xaero it keeps flying the normal spiral; otherwise it flies to the center of the next unmapped chunk. See [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md) for the full rules and caveats (it detects saved Xaero data, not currently loaded server chunks).
+> - **No scan-area cap:** as of `v1.20.0-spiral.4`, the former 1,500,000-chunk limit is removed. Scan coordinates and normal-route corners are derived analytically from their index (64-bit index, 32-bit chunk coordinates), so memory does not grow with the square of the radius. A large area still takes proportionally longer to scan.
 > - **Modified / added files:** `SpiralFlightProcess.java`, `SpiralExploreProcess.java`, `XaeroSurfaceMap.java`, `SpiralCommand.java`, `SpiralExploreCommand.java`, and `DefaultCommands.java` (registration).
 >
 > Status: compiled and packaged successfully; the read-only Xaero surface parser was verified against region files from the installed Xaero World Map 1.47.2, and the scan geometry was simulated. It has not yet been flight-tested in-game. Use at your own risk.

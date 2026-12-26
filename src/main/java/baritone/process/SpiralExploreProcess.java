@@ -26,12 +26,9 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.phys.Vec3;
 
 import java.nio.file.Path;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
-import java.util.Locale;
 
 /**
  * Creative-flight exploration driven by the saved chunks in Xaero's World Map.
@@ -48,29 +45,33 @@ import java.util.Locale;
  * A chunk counts as searched when Xaero has a persisted surface tile for it
  * or when the player has entered that chunk during this run (an overlay that
  * bridges Xaero's delayed disk writes).
+ * <p>
+ * Neither the scan sequence nor the normal-flight route is stored as an
+ * array. Both coordinates are derived analytically from their index, so the
+ * scan area is not subject to an arbitrary chunk-count limit and does not use
+ * memory proportional to the square of the radius.
  */
 public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
     public static final int LOOKAHEAD_CHUNKS = 125;
-    public static final int MAX_SCAN_CHUNKS = 1_500_000;
+    public static final int MAX_OUTER_RADIUS_CHUNKS = (Integer.MAX_VALUE - 1) / 2;
     public static final double BLOCKS_PER_CHUNK = 16.0;
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
     private static final long SCAN_REFRESH_MS = 180L;
+    private static final int[] DIR_X = {1, 0, -1, 0};
+    private static final int[] DIR_Z_CLOCKWISE = {0, 1, 0, -1};
 
     private final IBaritone baritone;
 
     private volatile boolean active;
     private volatile int generation;
-    private volatile int scanCursor;
+    private volatile long scanCursor;
+    private volatile long totalScanChunks;
     private volatile Set<Long> visitedChunks = ConcurrentHashMap.newKeySet();
     private volatile ScanSnapshot snapshot;
     private volatile String mapDirectory = "(not located yet)";
 
-    private long[] scanChunks;
-    private int[] routeChunkX;
-    private int[] routeChunkZ;
-    private int[] routeScanIndex;
     private int outerRadiusChunks;
     private int spacingChunks;
     private int ringCount;
@@ -79,9 +80,17 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private boolean clockwise;
     private Path gameDirectory;
 
+    // Normal coarse spiral state, generated one corner at a time. Accessed
+    // only on the client thread.
+    private long totalRouteLegs;
+    private long nextRouteLeg;
+    private int routeChunkX;
+    private int routeChunkZ;
+    private boolean routeAvailable;
+    private long routeWaypointsPassed;
+
     // Accessed only on the client thread.
-    private int routeWaypointIndex;
-    private int sparseTargetIndex = -1;
+    private long sparseTargetIndex = -1L;
     private boolean denseMode;
     private volatile String phase = "idle";
     private Thread scannerThread;
@@ -91,8 +100,10 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     }
 
     /**
-     * Validates a requested explore run. Outer radius and spacing must be whole
-     * numbers of chunks so that every route corner is an exact chunk center.
+     * Validates a requested explore run. There is no scan-area/chunk-count cap.
+     * Outer radius and spacing must be whole numbers of chunks; the radius is
+     * additionally bounded only by the 32-bit Minecraft chunk-coordinate and
+     * 64-bit spiral-index number ranges.
      */
     public static String validate(double outerRadiusChunks, double spacingChunks, double altitude, double speed) {
         if (!isWholeNumber(spacingChunks) || spacingChunks < 1.0) {
@@ -104,9 +115,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         if (outerRadiusChunks + 1.0E-9 < spacingChunks) {
             return "outerRadius must be at least one spacing";
         }
-        long side = (long) (Math.floor(outerRadiusChunks) * 2L + 1L);
-        if (side * side > MAX_SCAN_CHUNKS) {
-            return "scan area is too large (" + (side * side) + " chunks); maximum is " + MAX_SCAN_CHUNKS + " chunks";
+        if (outerRadiusChunks > MAX_OUTER_RADIUS_CHUNKS) {
+            return "outerRadius exceeds the 32-bit chunk coordinate / 64-bit scan index range";
         }
         if (!Double.isFinite(altitude)) {
             return "altitude must be a finite number";
@@ -132,14 +142,20 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.clockwise = clockwise;
         this.gameDirectory = gameDirectory;
         this.visitedChunks = ConcurrentHashMap.newKeySet();
-        this.scanCursor = 0;
-        this.routeWaypointIndex = 0;
-        this.sparseTargetIndex = -1;
+        this.scanCursor = 0L;
+        long side = (long) outerRadiusChunks * 2L + 1L;
+        this.totalScanChunks = side * side;
+        this.totalRouteLegs = (long) ringCount * 4L;
+        this.nextRouteLeg = 0L;
+        this.routeChunkX = 0;
+        this.routeChunkZ = 0;
+        this.routeAvailable = true;
+        this.routeWaypointsPassed = 0;
+        this.sparseTargetIndex = -1L;
         this.denseMode = false;
         this.phase = "waiting for Xaero scan";
         this.snapshot = null;
         this.mapDirectory = "(not located yet)";
-        buildGeometry();
         this.active = true;
         final int workerGeneration = this.generation;
         scannerThread = new Thread(() -> scanLoop(workerGeneration), "Baritone-Spiral-Xaero-Scanner");
@@ -147,62 +163,95 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         scannerThread.start();
     }
 
-    private void buildGeometry() {
-        int side = outerRadiusChunks * 2 + 1;
-        int total = side * side;
-        scanChunks = new long[total];
+    private int zSign() {
+        return clockwise ? 1 : -1;
+    }
 
-        int[] dirX = {1, 0, -1, 0};
-        int[] dirZ = clockwise ? new int[]{0, 1, 0, -1} : new int[]{0, -1, 0, 1};
-        int x = 0;
-        int z = 0;
-        int index = 0;
-        scanChunks[index++] = XaeroSurfaceMap.pack(x, z);
-        int leg = 0;
-        while (index < total) {
-            int length = leg / 2 + 1;
-            int direction = leg % 4;
-            for (int step = 0; step < length && index < total; step++) {
-                x += dirX[direction];
-                z += dirZ[direction];
-                scanChunks[index++] = XaeroSurfaceMap.pack(x, z);
-            }
-            leg++;
+    /**
+     * Unit-step square-spiral index -> chunk coordinate.
+     * Index 0 is (0,0); ring r starts at (r, -(r-1)) for clockwise.
+     */
+    private long chunkAt(long index) {
+        if (index == 0L) {
+            return XaeroSurfaceMap.pack(0, 0);
         }
+        long squareRoot = (long) Math.sqrt((double) index);
+        while ((squareRoot + 1L) * (squareRoot + 1L) <= index) {
+            squareRoot++;
+        }
+        while (squareRoot * squareRoot > index) {
+            squareRoot--;
+        }
+        long r = (squareRoot + 1L) / 2L;
+        long ringStart = (2L * r - 1L) * (2L * r - 1L);
+        long k = index - ringStart;
+        long x;
+        long z;
+        if (k < 2L * r) {
+            x = r;
+            z = -r + 1L + k;
+        } else if (k < 4L * r) {
+            long kk = k - 2L * r;
+            x = r - 1L - kk;
+            z = r;
+        } else if (k < 6L * r) {
+            long kk = k - 4L * r;
+            x = -r;
+            z = r - 1L - kk;
+        } else {
+            long kk = k - 6L * r;
+            x = -r + 1L + kk;
+            z = -r;
+        }
+        if (!clockwise) {
+            z = -z;
+        }
+        return XaeroSurfaceMap.pack((int) x, (int) z);
+    }
 
-        // Coarse spiral flight corners, measured in chunk coordinates.
-        int legCount = ringCount * 4;
-        routeChunkX = new int[legCount + 1];
-        routeChunkZ = new int[legCount + 1];
-        int rx = 0;
-        int rz = 0;
-        routeChunkX[0] = 0;
-        routeChunkZ[0] = 0;
-        for (int i = 0; i < legCount; i++) {
-            int length = spacingChunks * (i / 2 + 1);
-            int direction = i % 4;
-            rx += dirX[direction] * length;
-            rz += dirZ[direction] * length;
-            routeChunkX[i + 1] = rx;
-            routeChunkZ[i + 1] = rz;
+    /**
+     * Chunk coordinate -> unit-step square-spiral index (inverse of chunkAt).
+     */
+    private long spiralIndex(int x, int z) {
+        int mirroredZ = clockwise ? z : -z;
+        if (x == 0 && mirroredZ == 0) {
+            return 0L;
         }
+        long r = Math.max(Math.abs((long) x), Math.abs((long) mirroredZ));
+        long ringStart = (2L * r - 1L) * (2L * r - 1L);
+        long k;
+        if (x == r && mirroredZ > -r) {
+            k = mirroredZ + r - 1L;
+        } else if (mirroredZ == r) {
+            k = 3L * r - 1L - x;
+        } else if (x == -r) {
+            k = 5L * r - 1L - mirroredZ;
+        } else {
+            k = 7L * r - 1L + x;
+        }
+        return ringStart + k;
+    }
 
-        // Locate each coarse corner in the unit-spiral scan order. The corners
-        // are a subsequence of the unit spiral in the same direction.
-        Map<Long, Integer> pending = new HashMap<>();
-        for (int i = 0; i < routeChunkX.length; i++) {
-            pending.put(XaeroSurfaceMap.pack(routeChunkX[i], routeChunkZ[i]), i);
+    /**
+     * Generates the next coarse normal-spiral corner in O(1).
+     */
+    private void advanceRoute() {
+        if (nextRouteLeg >= totalRouteLegs) {
+            routeAvailable = false;
+            return;
         }
-        routeScanIndex = new int[routeChunkX.length];
-        java.util.Arrays.fill(routeScanIndex, -1);
-        for (int i = 0; i < scanChunks.length && !pending.isEmpty(); i++) {
-            Integer routeIndex = pending.remove(scanChunks[i]);
-            if (routeIndex != null) {
-                routeScanIndex[routeIndex] = i;
-            }
-        }
-        if (!pending.isEmpty()) {
-            throw new IllegalStateException("Internal geometry error: coarse waypoint is outside scan spiral");
+        int direction = (int) (nextRouteLeg % 4L);
+        long length = (long) spacingChunks * (nextRouteLeg / 2L + 1L);
+        routeChunkX = (int) (routeChunkX + DIR_X[direction] * length);
+        routeChunkZ = (int) (routeChunkZ + DIR_Z_CLOCKWISE[direction] * zSign() * length);
+        nextRouteLeg++;
+        routeWaypointsPassed++;
+        routeAvailable = true;
+    }
+
+    private void advanceRouteToCursor() {
+        while (routeAvailable && spiralIndex(routeChunkX, routeChunkZ) < scanCursor) {
+            advanceRoute();
         }
     }
 
@@ -216,19 +265,19 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                     mapDirectory = map.directory().toString();
                 }
                 map.beginScan();
-                int cursor = Math.max(0, Math.min(scanCursor, scanChunks.length));
-                int windowLength = Math.min(LOOKAHEAD_CHUNKS, scanChunks.length - cursor);
+                long cursor = Math.max(0L, Math.min(scanCursor, totalScanChunks));
+                int windowLength = (int) Math.min((long) LOOKAHEAD_CHUNKS, totalScanChunks - cursor);
                 Set<Long> visited = visitedChunks;
                 int missingInWindow = 0;
-                int nextMissing = -1;
-                for (int i = cursor; i < scanChunks.length; i++) {
-                    long key = scanChunks[i];
+                long nextMissing = -1L;
+                for (long i = cursor; i < totalScanChunks; i++) {
+                    long key = chunkAt(i);
                     boolean searched = visited.contains(key) || map.isMapped(XaeroSurfaceMap.unpackX(key), XaeroSurfaceMap.unpackZ(key));
                     if (!searched) {
                         if (i < cursor + windowLength) {
                             missingInWindow++;
                         }
-                        if (nextMissing == -1) {
+                        if (nextMissing == -1L) {
                             nextMissing = i;
                         }
                     }
@@ -245,7 +294,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                 consecutiveErrors++;
                 if (consecutiveErrors >= 3) {
                     if (active && generation == workerGeneration) {
-                        snapshot = new ScanSnapshot(workerGeneration, scanCursor, 0, 0, -1, "Xaero scan failed: " + t.getMessage());
+                        snapshot = new ScanSnapshot(workerGeneration, scanCursor, 0, 0, -1L, "Xaero scan failed: " + t.getMessage());
                     }
                 }
                 map = null;
@@ -307,15 +356,16 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             return null;
         }
 
-        if (sparseTargetIndex >= 0) {
-            int targetIndex = sparseTargetIndex;
-            int targetChunkX = XaeroSurfaceMap.unpackX(scanChunks[targetIndex]);
-            int targetChunkZ = XaeroSurfaceMap.unpackZ(scanChunks[targetIndex]);
+        if (sparseTargetIndex >= 0L) {
+            long targetIndex = sparseTargetIndex;
+            long key = chunkAt(targetIndex);
+            int targetChunkX = XaeroSurfaceMap.unpackX(key);
+            int targetChunkZ = XaeroSurfaceMap.unpackZ(key);
             boolean arrived = flyToward(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
             if (arrived) {
-                visitedChunks.add(scanChunks[targetIndex]);
-                sparseTargetIndex = -1;
-                scanCursor = targetIndex + 1;
+                visitedChunks.add(key);
+                sparseTargetIndex = -1L;
+                scanCursor = targetIndex + 1L;
                 advanceRouteToCursor();
             }
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
@@ -327,49 +377,45 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
-        if (scanCursor >= scanChunks.length) {
+        if (scanCursor >= totalScanChunks) {
             complete();
             return null;
         }
 
         boolean dense = current.windowLength == LOOKAHEAD_CHUNKS && current.missingInWindow * 4 > LOOKAHEAD_CHUNKS * 3;
-        if (dense && routeWaypointIndex < routeChunkX.length) {
+        if (dense) {
+            advanceRouteToCursor();
+        }
+        if (dense && routeAvailable) {
             denseMode = true;
             phase = "dense window -> normal spiral";
-            int targetChunkX = routeChunkX[routeWaypointIndex];
-            int targetChunkZ = routeChunkZ[routeWaypointIndex];
-            boolean arrived = flyToward(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
+            boolean arrived = flyToward(player, pos, routeChunkX * 16.0 + 8.0, routeChunkZ * 16.0 + 8.0, speedPerTick);
             if (arrived) {
-                routeWaypointIndex++;
+                advanceRoute();
             }
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
         denseMode = false;
-        if (current.nextMissingIndex < 0) {
+        if (current.nextMissingIndex < 0L) {
             complete();
             return null;
         }
-        int targetIndex = current.nextMissingIndex;
+        long targetIndex = current.nextMissingIndex;
         sparseTargetIndex = targetIndex;
         scanCursor = targetIndex;
         phase = "sparse missing chunk -> center";
-        int targetChunkX = XaeroSurfaceMap.unpackX(scanChunks[targetIndex]);
-        int targetChunkZ = XaeroSurfaceMap.unpackZ(scanChunks[targetIndex]);
+        long targetKey = chunkAt(targetIndex);
+        int targetChunkX = XaeroSurfaceMap.unpackX(targetKey);
+        int targetChunkZ = XaeroSurfaceMap.unpackZ(targetKey);
         boolean arrived = flyToward(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
         if (arrived) {
-            visitedChunks.add(scanChunks[targetIndex]);
-            sparseTargetIndex = -1;
-            scanCursor = targetIndex + 1;
+            visitedChunks.add(targetKey);
+            sparseTargetIndex = -1L;
+            scanCursor = targetIndex + 1L;
             advanceRouteToCursor();
         }
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
-    }
-
-    private void advanceRouteToCursor() {
-        while (routeWaypointIndex < routeScanIndex.length && routeScanIndex[routeWaypointIndex] < scanCursor) {
-            routeWaypointIndex++;
-        }
     }
 
     /**
@@ -414,7 +460,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
     private void complete() {
         stop(true);
-        logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: scanned square radius %d chunks, %d chunks in scan order, no unsearched surface chunks remain.", outerRadiusChunks, scanChunks.length));
+        logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: scanned square radius %d chunks, %d chunks in scan order, no unsearched surface chunks remain.", outerRadiusChunks, totalScanChunks));
     }
 
     private void stop(boolean zeroVelocity) {
@@ -434,7 +480,6 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         if (!active) {
             return "Auto spiral exploration is not running";
         }
-        int total = scanChunks == null ? 0 : scanChunks.length;
         ScanSnapshot s = snapshot;
         String scanState;
         if (s == null || s.generation != generation) {
@@ -445,13 +490,14 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             scanState = String.format(Locale.ROOT, "window=%d chunks, unsearched=%d, searched=%d, nextMissingIndex=%d", s.windowLength, s.missingInWindow, s.windowLength - s.missingInWindow, s.nextMissingIndex);
         }
         String target = "(none)";
-        if (sparseTargetIndex >= 0) {
-            target = String.format(Locale.ROOT, "sparse chunk center=(%.0f, %.0f) block", XaeroSurfaceMap.unpackX(scanChunks[sparseTargetIndex]) * 16.0 + 8.0, XaeroSurfaceMap.unpackZ(scanChunks[sparseTargetIndex]) * 16.0 + 8.0);
-        } else if (denseMode && routeWaypointIndex < routeChunkX.length) {
-            target = String.format(Locale.ROOT, "normal spiral corner chunk=(%d, %d)", routeChunkX[routeWaypointIndex], routeChunkZ[routeWaypointIndex]);
+        if (sparseTargetIndex >= 0L) {
+            long key = chunkAt(sparseTargetIndex);
+            target = String.format(Locale.ROOT, "sparse chunk center=(%.0f, %.0f) block", XaeroSurfaceMap.unpackX(key) * 16.0 + 8.0, XaeroSurfaceMap.unpackZ(key) * 16.0 + 8.0);
+        } else if (denseMode && routeAvailable) {
+            target = String.format(Locale.ROOT, "normal spiral corner chunk=(%d, %d)", routeChunkX, routeChunkZ);
         }
-        return String.format(Locale.ROOT, "Auto spiral: phase=%s, cursor=%d/%d, %s, target=%s, visitedOverlay=%d, mode=%s, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
-                phase, scanCursor, total, scanState, target, visitedChunks.size(), denseMode ? "dense" : "sparse", outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
+        return String.format(Locale.ROOT, "Auto spiral: phase=%s, cursor=%d/%d, %s, target=%s, waypointsPassed=%d, visitedOverlay=%d, mode=%s, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
+                phase, scanCursor, totalScanChunks, scanState, target, routeWaypointsPassed, visitedChunks.size(), denseMode ? "dense" : "sparse", outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
                 altitude, speedBlocksPerSecond, clockwise ? "cw" : "ccw", mapDirectory);
     }
 
@@ -482,13 +528,13 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
     private static final class ScanSnapshot {
         final int generation;
-        final int cursor;
+        final long cursor;
         final int windowLength;
         final int missingInWindow;
-        final int nextMissingIndex;
+        final long nextMissingIndex;
         final String error;
 
-        ScanSnapshot(int generation, int cursor, int windowLength, int missingInWindow, int nextMissingIndex, String error) {
+        ScanSnapshot(int generation, long cursor, int windowLength, int missingInWindow, long nextMissingIndex, String error) {
             this.generation = generation;
             this.cursor = cursor;
             this.windowLength = windowLength;

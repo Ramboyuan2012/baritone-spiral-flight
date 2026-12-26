@@ -108,8 +108,8 @@ public class SpiralExploreCommand extends Command {
         int spacing = (int) Math.rint(spacingChunks);
         int rings = requestedOuter / spacing;
         int effectiveOuter = rings * spacing;
-        int side = effectiveOuter * 2 + 1;
-        int total = side * side;
+        long side = (long) effectiveOuter * 2L + 1L;
+        long total = side * side;
 
         baritone.getPathingBehavior().cancelEverything();
         explore.start(requestedOuter, spacing, altitude, speed, clockwise, ctx.minecraft().gameDirectory.toPath());
@@ -151,6 +151,7 @@ public class SpiralExploreCommand extends Command {
                 "> autospiral stop",
                 "",
                 "outerRadiusChunks and spacingChunks must be positive whole numbers of chunks (1 chunk = 16 blocks).",
+                "There is no scan-area/chunk-count cap. Coordinates are derived analytically from the scan index, so memory use does not grow with the square of the radius.",
                 "Defaults: spacing=3 chunks, altitude=current Y, speed=4 blocks/second, direction=cw.",
                 "The normal spiral corners are chunk centers: (0,0)->(spacing,0)->(spacing,spacing)->(-spacing,spacing)->(-spacing,-spacing)->...",
                 "Requires Xaero's World Map to be installed and creative flight permission (mayFly)."
