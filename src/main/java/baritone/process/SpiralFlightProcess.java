@@ -25,38 +25,44 @@ import baritone.api.utils.Helper;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * Creative-flight spiral centred on world X=0, Z=0.
+ * Creative-flight square spiral centred on block X=0, Z=0.
+ * <p>
+ * Coordinates in the user-facing command are chunk coordinates. Chunk point
+ * (cx, cz) maps to block point (cx * 16, cz * 16). With chunk spacing 3 and
+ * the default clockwise direction, the waypoints are:
+ * (0,0) -> (3,0) -> (3,3) -> (-3,3) -> (-3,-3) -> (6,-3) -> ...
  * <p>
  * This process deliberately does not use the walking pathfinder. It asks
  * Baritone's process manager to keep normal pathing paused, then steers the
- * local creative-flying player toward a continuously expanding spiral. Map
+ * local creative-flying player between the generated waypoints. Map
  * recording remains entirely the job of the installed map mod.
  */
 public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
 
-    private static final double TWO_PI = Math.PI * 2.0;
-    private static final double MIN_INNER_RADIUS = 1.0;
+    public static final double BLOCKS_PER_CHUNK = 16.0;
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
+    private static final int MAX_RINGS = 10000;
 
     private final IBaritone baritone;
 
     private boolean active;
-    private double innerRadius;
-    private double outerRadius;
-    private double ringSpacing;
+    private double requestedOuterChunks;
+    private double outerChunks;
+    private double spacingChunks;
+    private int ringCount;
     private double altitude;
     private double speedBlocksPerSecond;
-    private int direction; // +1 = counterclockwise, -1 = clockwise
+    private boolean clockwise;
 
-    private double lastPolarAngle;
-    private double angularProgress;
-    private boolean enteredSpiral;
-    private boolean reachedOuterRadius;
-    private double finishProgress;
+    private List<double[]> waypoints;
+    private int waypointIndex;
+    private boolean finishPending;
 
     public SpiralFlightProcess(IBaritone baritone) {
         this.baritone = baritone;
@@ -65,18 +71,19 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
     /**
      * @return null when the settings are valid, otherwise a human-readable error.
      */
-    public static String validate(double innerRadius, double outerRadius, double ringSpacing, double altitude, double speed) {
-        if (!Double.isFinite(outerRadius) || outerRadius < MIN_INNER_RADIUS) {
-            return "outerRadius must be a finite number >= " + MIN_INNER_RADIUS;
+    public static String validate(double outerChunks, double spacingChunks, double altitude, double speed) {
+        if (!Double.isFinite(spacingChunks) || spacingChunks <= 0.0) {
+            return "spacing must be a finite number > 0 (unit: chunks)";
         }
-        if (!Double.isFinite(innerRadius) || innerRadius < MIN_INNER_RADIUS) {
-            return "innerRadius must be a finite number >= " + MIN_INNER_RADIUS;
+        if (!Double.isFinite(outerChunks) || outerChunks <= 0.0) {
+            return "outerRadius must be a finite number > 0 (unit: chunks)";
         }
-        if (innerRadius > outerRadius) {
-            return "innerRadius must not be larger than outerRadius";
+        if (outerChunks + 1.0E-9 < spacingChunks) {
+            return "outerRadius must be at least one spacing";
         }
-        if (!Double.isFinite(ringSpacing) || ringSpacing <= 0.0) {
-            return "ringSpacing must be a finite number > 0";
+        double rings = Math.floor(outerChunks / spacingChunks + 1.0E-9);
+        if (rings > MAX_RINGS) {
+            return "too many rings (max " + MAX_RINGS + "); increase spacing or reduce outerRadius";
         }
         if (!Double.isFinite(altitude)) {
             return "altitude must be a finite number";
@@ -87,19 +94,41 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
         return null;
     }
 
-    public void start(double innerRadius, double outerRadius, double ringSpacing, double altitude, double speedBlocksPerSecond, boolean counterclockwise) {
-        this.innerRadius = innerRadius;
-        this.outerRadius = outerRadius;
-        this.ringSpacing = ringSpacing;
+    /**
+     * Builds the square-spiral waypoints in block coordinates.
+     * <p>
+     * Leg lengths are spacing, spacing, 2*spacing, 2*spacing, 3*spacing, ...
+     * with directions +X, +Z, -X, -Z for clockwise (the direction shown in
+     * the specification). The route starts at the origin (0,0).
+     */
+    private static List<double[]> buildWaypoints(double spacingChunks, int rings, boolean clockwise) {
+        double spacingBlocks = spacingChunks * BLOCKS_PER_CHUNK;
+        int[] dirX = {1, 0, -1, 0};
+        int[] dirZ = clockwise ? new int[]{0, 1, 0, -1} : new int[]{0, -1, 0, 1};
+        List<double[]> result = new ArrayList<>(rings * 4 + 1);
+        double x = 0.0;
+        double z = 0.0;
+        result.add(new double[]{0.0, 0.0});
+        for (int leg = 0; leg < rings * 4; leg++) {
+            double lengthBlocks = spacingBlocks * (leg / 2 + 1);
+            x += dirX[leg % 4] * lengthBlocks;
+            z += dirZ[leg % 4] * lengthBlocks;
+            result.add(new double[]{x, z});
+        }
+        return result;
+    }
+
+    public void start(double requestedOuterChunks, double spacingChunks, double altitude, double speedBlocksPerSecond, boolean clockwise) {
+        this.requestedOuterChunks = requestedOuterChunks;
+        this.spacingChunks = spacingChunks;
+        this.ringCount = (int) Math.floor(requestedOuterChunks / spacingChunks + 1.0E-9);
+        this.outerChunks = ringCount * spacingChunks;
         this.altitude = altitude;
         this.speedBlocksPerSecond = speedBlocksPerSecond;
-        this.direction = counterclockwise ? 1 : -1;
-        this.lastPolarAngle = 0.0;
-        this.angularProgress = 0.0;
-        this.enteredSpiral = false;
-        this.reachedOuterRadius = false;
-        // When innerRadius == outerRadius this is a single circular lap.
-        this.finishProgress = innerRadius >= outerRadius ? TWO_PI : Double.POSITIVE_INFINITY;
+        this.clockwise = clockwise;
+        this.waypoints = buildWaypoints(spacingChunks, ringCount, clockwise);
+        this.waypointIndex = 0;
+        this.finishPending = false;
         this.active = true;
     }
 
@@ -109,28 +138,23 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
 
     public String status() {
         if (!active) {
-            return "Spiral flight is not running";
+            return "Square spiral flight is not running";
         }
         LocalPlayer player = baritone.getPlayerContext().player();
         if (player == null) {
-            return "Spiral flight is active but there is no local player";
+            return "Square spiral flight is active but there is no local player";
         }
         Vec3 p = player.position();
-        double distance = Math.hypot(p.x, p.z);
-        double target = currentTargetRadius();
+        double currentRadiusChunks = Math.max(Math.abs(p.x), Math.abs(p.z)) / BLOCKS_PER_CHUNK;
+        int shownIndex = Math.min(waypointIndex, waypoints.size() - 1);
+        double[] target = waypoints.get(shownIndex);
         return String.format(
                 Locale.ROOT,
-                "Spiral: position=(%.2f, %.2f), radius=%.2f, targetRadius=%.2f, range=%.2f..%.2f, spacing=%.2f, Y=%.2f, speed=%.2f blocks/s, direction=%s, turns=%.3f",
-                p.x, p.z, distance, target, innerRadius, outerRadius, ringSpacing, altitude, speedBlocksPerSecond,
-                direction > 0 ? "ccw" : "cw", Math.max(0.0, angularProgress) / TWO_PI
+                "Square spiral: blocks=(%.2f, %.2f), radius=%.3f chunks, target=(%.3f, %.3f) chunks, waypoint=%d/%d, spacing=%.3f chunks, outer=%.3f chunks (%d rings), requestedOuter=%.3f, Y=%.2f, speed=%.2f blocks/s, direction=%s",
+                p.x, p.z, currentRadiusChunks, target[0] / BLOCKS_PER_CHUNK, target[1] / BLOCKS_PER_CHUNK,
+                shownIndex, waypoints.size() - 1, spacingChunks, outerChunks, ringCount, requestedOuterChunks,
+                altitude, speedBlocksPerSecond, clockwise ? "cw" : "ccw"
         );
-    }
-
-    private double currentTargetRadius() {
-        if (reachedOuterRadius) {
-            return outerRadius;
-        }
-        return Math.min(outerRadius, innerRadius + ringSpacing * Math.max(0.0, angularProgress) / TWO_PI);
     }
 
     @Override
@@ -161,70 +185,51 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
         }
 
         Vec3 pos = player.position();
-        double dx = pos.x;
-        double dz = pos.z;
-        double distance = Math.hypot(dx, dz);
-        double polarAngle = distance > 1.0E-6 ? Math.atan2(dz, dx) : 0.0;
         double speedPerTick = speedBlocksPerSecond / 20.0;
 
-        double yError = altitude - pos.y;
-        double maxVertical = Math.min(0.25, speedPerTick * 0.75);
-        double vy = Math.abs(yError) < 0.01 ? 0.0 : clamp(yError * 0.05, -maxVertical, maxVertical);
-
-        double radialX;
-        double radialZ;
-        if (distance > 1.0E-4) {
-            radialX = dx / distance;
-            radialZ = dz / distance;
-        } else {
-            // At the exact centre there is no polar angle. Start toward +X.
-            radialX = 1.0;
-            radialZ = 0.0;
-        }
-
-        if (!enteredSpiral) {
-            // First get onto the requested inner ring. Counting an angle near
-            // the origin would be meaningless (and would advance the spiral
-            // radius far too quickly), so move radially until we are close.
-            double tolerance = Math.max(0.1, Math.min(1.0, innerRadius * 0.25));
-            if (Math.abs(distance - innerRadius) <= tolerance) {
-                enteredSpiral = true;
-                lastPolarAngle = polarAngle;
-                angularProgress = 0.0;
-            } else {
-                double radialCorrection = clamp((innerRadius - distance) * 0.02, -0.8 * speedPerTick, 0.8 * speedPerTick);
-                applyFlightVelocity(player, radialX * radialCorrection, radialZ * radialCorrection, vy, speedPerTick);
+        if (finishPending) {
+            // The previous tick's velocity took us onto the final waypoint.
+            // If an explicit target altitude was supplied, hold at the final
+            // point until that altitude is reached before ending the task.
+            double remainingY = altitude - pos.y;
+            if (Math.abs(remainingY) > 0.05) {
+                double maxVertical = Math.min(0.25, speedPerTick * 0.75);
+                double vy = clamp(remainingY * 0.05, -maxVertical, maxVertical);
+                applyFlightVelocity(player, 0.0, 0.0, vy, speedPerTick);
                 return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
             }
-        }
-
-        // Unwrap the angle so crossing the +/-pi seam does not create a jump.
-        double deltaAngle = Math.atan2(Math.sin(polarAngle - lastPolarAngle), Math.cos(polarAngle - lastPolarAngle));
-        lastPolarAngle = polarAngle;
-        angularProgress += direction * deltaAngle;
-
-        if (!reachedOuterRadius && innerRadius + ringSpacing * Math.max(0.0, angularProgress) / TWO_PI >= outerRadius) {
-            reachedOuterRadius = true;
-            // Finish one complete lap at the outer radius so that the final
-            // ring is filled rather than stopping as soon as it is reached.
-            finishProgress = Math.max(0.0, angularProgress) + TWO_PI;
-        }
-        if (angularProgress >= finishProgress) {
             finish();
             return null;
         }
 
-        double targetRadius = currentTargetRadius();
-        double tangentX = -radialZ * direction;
-        double tangentZ = radialX * direction;
+        if (waypointIndex >= waypoints.size()) {
+            finish();
+            return null;
+        }
 
-        // Direct velocity control makes the configured speed meaningful while
-        // flying (holding the vanilla forward key would only give one speed).
-        double radialCorrection = clamp((targetRadius - distance) * 0.02, -0.8 * speedPerTick, 0.8 * speedPerTick);
-        double tangentialSpeed = Math.sqrt(Math.max(0.0, speedPerTick * speedPerTick - radialCorrection * radialCorrection));
-        double vx = radialX * radialCorrection + tangentX * tangentialSpeed;
-        double vz = radialZ * radialCorrection + tangentZ * tangentialSpeed;
+        double[] target = waypoints.get(waypointIndex);
+        double dx = target[0] - pos.x;
+        double dz = target[1] - pos.z;
+        double distance = Math.hypot(dx, dz);
+        double vx;
+        double vz;
+        if (distance <= speedPerTick) {
+            // Land exactly on the corner. The next tick starts the next leg,
+            // giving the square spiral its sharp turns rather than a curve.
+            vx = dx;
+            vz = dz;
+            waypointIndex++;
+            if (waypointIndex >= waypoints.size()) {
+                finishPending = true;
+            }
+        } else {
+            vx = dx / distance * speedPerTick;
+            vz = dz / distance * speedPerTick;
+        }
 
+        double yError = altitude - pos.y;
+        double maxVertical = Math.min(0.25, speedPerTick * 0.75);
+        double vy = Math.abs(yError) < 0.01 ? 0.0 : clamp(yError * 0.05, -maxVertical, maxVertical);
         applyFlightVelocity(player, vx, vz, vy, speedPerTick);
 
         // REQUEST_PAUSE keeps Baritone's walking path executor from replacing
@@ -234,7 +239,9 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
 
     private static void applyFlightVelocity(LocalPlayer player, double vx, double vz, double vy, double speedPerTick) {
         player.setDeltaMovement(vx, vy, vz);
-        player.setYRot((float) Math.toDegrees(Math.atan2(-vx, vz)));
+        if (Math.abs(vx) + Math.abs(vz) > 1.0E-9) {
+            player.setYRot((float) Math.toDegrees(Math.atan2(-vx, vz)));
+        }
         player.setXRot((float) -Math.toDegrees(Math.atan2(vy, speedPerTick)));
     }
 
@@ -245,7 +252,7 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
 
     private void finish() {
         stop(true);
-        logDirect(String.format(Locale.ROOT, "Spiral flight finished at radius %.2f (one full outer lap completed)", outerRadius));
+        logDirect(String.format(Locale.ROOT, "Square spiral flight finished: outer radius %.3f chunks (%d rings), final waypoint (%.0f, %.0f) blocks", outerChunks, ringCount, waypoints.get(waypoints.size() - 1)[0], waypoints.get(waypoints.size() - 1)[1]));
     }
 
     private void stop(boolean zeroVelocity) {
@@ -285,6 +292,6 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
 
     @Override
     public String displayName0() {
-        return String.format(Locale.ROOT, "Spiral Flight (%.1f..%.1f)", innerRadius, outerRadius);
+        return String.format(Locale.ROOT, "Square Spiral Flight (spacing %.3f chunks, outer %.3f chunks)", spacingChunks, outerChunks);
     }
 }

@@ -31,30 +31,30 @@ import java.util.Locale;
 import java.util.stream.Stream;
 
 /**
- * Starts an outward creative-flight spiral centred on world X=0, Z=0.
- * Only movement is controlled here; mapping is left to the user's map mod.
+ * Starts a square outward spiral centred on block X=0, Z=0.
+ * Radius and spacing are measured in chunks. Only movement is controlled
+ * here; mapping is left to the user's map mod.
  */
 public class SpiralCommand extends Command {
 
-    public static final double DEFAULT_INNER_RADIUS = 4.0;
-    public static final double DEFAULT_RING_SPACING = 4.0;
-    public static final double DEFAULT_SPEED = 4.0;
+    public static final double DEFAULT_SPACING_CHUNKS = 3.0;
+    public static final double DEFAULT_SPEED_BLOCKS_PER_SECOND = 4.0;
 
     private final SpiralFlightProcess spiral;
 
     public SpiralCommand(IBaritone baritone) {
-        super(baritone, "spiral", "orbitflight");
+        super(baritone, "spiral", "squarespiral");
         this.spiral = new SpiralFlightProcess(baritone);
         baritone.getPathingControlManager().registerProcess(this.spiral);
     }
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
-        args.requireMax(6);
+        args.requireMax(5);
         if (args.hasAny() && args.peekString().equalsIgnoreCase("stop")) {
             args.requireExactly(1);
             baritone.getPathingBehavior().cancelEverything();
-            logDirect("Spiral flight stopped");
+            logDirect("Square spiral flight stopped");
             return;
         }
         if (args.hasAny() && args.peekString().equalsIgnoreCase("status")) {
@@ -64,18 +64,14 @@ public class SpiralCommand extends Command {
         }
 
         args.requireMin(1);
-        double outerRadius = args.getAs(Double.class);
-        double innerRadius = DEFAULT_INNER_RADIUS;
-        double ringSpacing = DEFAULT_RING_SPACING;
+        double outerChunks = args.getAs(Double.class);
+        double spacingChunks = DEFAULT_SPACING_CHUNKS;
         double altitude = Double.NaN;
-        double speed = DEFAULT_SPEED;
-        boolean counterclockwise = true;
+        double speed = DEFAULT_SPEED_BLOCKS_PER_SECOND;
+        boolean clockwise = true;
 
         if (args.hasAny()) {
-            innerRadius = args.getAs(Double.class);
-        }
-        if (args.hasAny()) {
-            ringSpacing = args.getAs(Double.class);
+            spacingChunks = args.getAs(Double.class);
         }
         if (args.hasAny()) {
             altitude = args.getAs(Double.class);
@@ -86,9 +82,9 @@ public class SpiralCommand extends Command {
         if (args.hasAny()) {
             String direction = args.getString().toLowerCase(Locale.ROOT);
             if (direction.equals("cw") || direction.equals("clockwise")) {
-                counterclockwise = false;
+                clockwise = true;
             } else if (direction.equals("ccw") || direction.equals("counterclockwise")) {
-                counterclockwise = true;
+                clockwise = false;
             } else {
                 throw new CommandInvalidStateException("direction must be cw or ccw");
             }
@@ -105,20 +101,29 @@ public class SpiralCommand extends Command {
         if (Double.isNaN(altitude)) {
             altitude = player.position().y;
         }
-        String validationError = SpiralFlightProcess.validate(innerRadius, outerRadius, ringSpacing, altitude, speed);
+        String validationError = SpiralFlightProcess.validate(outerChunks, spacingChunks, altitude, speed);
         if (validationError != null) {
             throw new CommandInvalidStateException(validationError);
         }
 
+        int rings = (int) Math.floor(outerChunks / spacingChunks + 1.0E-9);
+        double effectiveOuterChunks = rings * spacingChunks;
+        double spacingBlocks = spacingChunks * SpiralFlightProcess.BLOCKS_PER_CHUNK;
+        double outerBlocks = effectiveOuterChunks * SpiralFlightProcess.BLOCKS_PER_CHUNK;
+
         // Stop existing Baritone tasks before taking over movement. This also
         // stops a previously running spiral through onLostControl().
         baritone.getPathingBehavior().cancelEverything();
-        spiral.start(innerRadius, outerRadius, ringSpacing, altitude, speed, counterclockwise);
+        spiral.start(outerChunks, spacingChunks, altitude, speed, clockwise);
         logDirect(String.format(
                 Locale.ROOT,
-                "Spiral flight started: centre=(0,0), inner=%.2f, outer=%.2f, ringSpacing=%.2f, Y=%.2f, speed=%.2f blocks/s, direction=%s. Use #stop to stop or #spiral status to check.",
-                innerRadius, outerRadius, ringSpacing, altitude, speed, counterclockwise ? "ccw" : "cw"
+                "Square spiral flight started: centre=(0,0) blocks, outer=%.3f chunks (%.1f blocks, %d full rings), spacing=%.3f chunks (%.1f blocks), Y=%.2f, speed=%.2f blocks/s, direction=%s. Chunk point (cx,cz) = block (cx*16, cz*16). Route: (0,0)->(%.3f,0)->(%.3f,%.3f)->... Use #stop to stop or #spiral status to check.",
+                effectiveOuterChunks, outerBlocks, rings, spacingChunks, spacingBlocks, altitude, speed,
+                clockwise ? "cw" : "ccw", spacingChunks, spacingChunks, spacingChunks
         ));
+        if (Math.abs(effectiveOuterChunks - outerChunks) > 1.0E-7) {
+            logDirect(String.format(Locale.ROOT, "Note: outerRadius was rounded down to %.3f chunks so the final square ring is complete.", effectiveOuterChunks));
+        }
     }
 
     @Override
@@ -132,22 +137,25 @@ public class SpiralCommand extends Command {
 
     @Override
     public String getShortDesc() {
-        return "Creative-flight outward spiral around (0,0)";
+        return "Square creative-flight spiral around (0,0), in chunks";
     }
 
     @Override
     public List<String> getLongDesc() {
         return Arrays.asList(
-                "Flies the local player in an outward spiral centred on world X=0, Z=0 using creative flight.",
+                "Flies the local player along an outward square spiral centred on world block X=0, Z=0 using creative flight.",
+                "Radius and spacing are measured in chunks (1 chunk = 16 blocks). Chunk point (cx,cz) is block (cx*16, cz*16).",
                 "This only controls movement (turn, altitude, speed); map recording is not handled.",
                 "",
                 "Usage:",
-                "> spiral <outerRadius> [innerRadius] [ringSpacing] [altitude] [speed] [cw|ccw]",
+                "> spiral <outerRadiusChunks> [spacingChunks] [altitude] [speedBlocksPerSecond] [cw|ccw]",
                 "> spiral status",
                 "> spiral stop",
                 "",
-                "Defaults: innerRadius=4, ringSpacing=4, altitude=current Y, speed=4 blocks/second, direction=ccw.",
-                "After reaching outerRadius it completes one more full lap and stops. #stop also stops it.",
+                "Defaults: spacing=3 chunks, altitude=current Y, speed=4 blocks/second, direction=cw.",
+                "With spacing 3 and cw the route is: (0,0)->(3,0)->(3,3)->(-3,3)->(-3,-3)->(6,-3)->(6,6)->... in chunk coordinates.",
+                "outerRadius is rounded down to a whole number of rings so the final square is complete.",
+                "The last waypoint is (-outerRadius,-outerRadius) for cw and (-outerRadius,+outerRadius) for ccw, in chunks.",
                 "Use cw or ccw as the final argument. If you pass a direction you must pass altitude and speed before it.",
                 "Requires creative flight permission (mayFly). Keep movement keys released while it is active."
         );

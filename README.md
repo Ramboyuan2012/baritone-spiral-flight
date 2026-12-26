@@ -4,13 +4,15 @@
 >
 > This is a personal fork of [upstream Baritone](https://github.com/cabaletta/baritone), based on its `26.3` branch at commit `20d2eff1d41d8f8d116f70484bbbd50d1452bded` (Baritone release version `1.20.0`).
 >
-> It adds an experimental `#spiral` command that flies the local creative-mode player in an outward spiral centred on world `X=0, Z=0`. It only controls movement; map recording is left to the user's map mod (for example Xaero's World Map).
+> It adds an experimental `#spiral` command that flies the local creative-mode player along an outward **square spiral** centred on world `X=0, Z=0`. Radius and spacing are configured in **chunks** (1 chunk = 16 blocks). With the default spacing of 3 chunks and clockwise direction, the chunk waypoints are `(0,0) -> (3,0) -> (3,3) -> (-3,3) -> (-3,-3) -> (6,-3) -> ...`. It only controls movement; map recording is left to the user's map mod (for example Xaero's World Map).
 >
 > - **Download:** [release/baritone-26.3-spiral-fabric.jar](release/baritone-26.3-spiral-fabric.jar)
 > - **Usage and parameters:** [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md)
 > - **Modified files:** `src/main/java/baritone/process/SpiralFlightProcess.java` (new), `src/main/java/baritone/command/defaults/SpiralCommand.java` (new), and `src/main/java/baritone/command/defaults/DefaultCommands.java` (registration).
 >
 > Status: compiled and packaged successfully; not yet test-flown in-game. Use at your own risk.
+>
+> Quick command example: `#spiral 12` (outer radius 12 chunks, spacing 3 chunks, clockwise, current Y, 4 blocks/s). Read [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md) for parameter details.
 
 ---
 
