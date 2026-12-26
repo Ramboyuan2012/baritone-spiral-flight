@@ -280,16 +280,23 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                 Set<Long> visited = visitedChunks;
                 int missingInWindow = 0;
                 long nextMissing = -1L;
+                long windowEnd = cursor + windowLength;
                 for (long i = cursor; i < totalScanChunks; i++) {
                     long key = chunkAt(i);
                     boolean searched = visited.contains(key) || map.isMapped(XaeroSurfaceMap.unpackX(key), XaeroSurfaceMap.unpackZ(key));
                     if (!searched) {
-                        if (i < cursor + windowLength) {
+                        if (i < windowEnd) {
                             missingInWindow++;
                         }
                         if (nextMissing == -1L) {
                             nextMissing = i;
                         }
+                    }
+                    // The decision only needs the 125-chunk window and the
+                    // first missing index. Never walk the rest of a huge
+                    // uncapped range just to refresh one snapshot.
+                    if (i + 1L >= windowEnd && nextMissing != -1L) {
+                        break;
                     }
                 }
                 if (active && generation == workerGeneration) {
@@ -409,7 +416,9 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
         if (current == null || current.generation != generation || current.cursor != scanCursor) {
             phase = "waiting for Xaero scan";
-            applyFlightVelocity(player, 0.0, 0.0, verticalVelocity(pos.y, speedPerTick), speedPerTick);
+            // Do not write a zero velocity every tick while waiting: that
+            // would also trap the player and make rotation/mouse input feel
+            // disabled. Leave normal control alone until a snapshot is ready.
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
