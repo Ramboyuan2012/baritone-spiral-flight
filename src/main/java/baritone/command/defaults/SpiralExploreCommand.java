@@ -142,7 +142,7 @@ public class SpiralExploreCommand extends Command {
         return Arrays.asList(
                 "Reads Xaero World Map surface files in a background thread and controls creative flight to explore unsearched 16x16 chunks.",
                 "The scan order is the unit-step square spiral over all chunks in the square [-outerRadius, +outerRadius], centred on block (0,0).",
-                "For the next 125 chunks from the current scan cursor: if more than 75% have no Xaero surface data, keep flying the normal spiral. Otherwise fly to the center of the next unsearched chunk.",
+                "For the next 50 chunks from the current scan frontier: if more than 75% have no Xaero surface data, keep flying without a dwell. Otherwise fly to the center of the nearest unsearched chunk and dwell one second so the centered 9x9 square is captured.",
                 "Recently entered chunks are overlaid as searched so Xaero's disk-write delay does not cause immediate revisits. Cave map data is ignored.",
                 "",
                 "Usage:",
@@ -153,7 +153,7 @@ public class SpiralExploreCommand extends Command {
                 "outerRadiusChunks and spacingChunks must be positive whole numbers of chunks (1 chunk = 16 blocks).",
                 "There is no scan-area/chunk-count cap. Coordinates are derived analytically from the scan index, so memory use does not grow with the square of the radius.",
                 "Defaults: spacing=3 chunks, altitude=current Y, speed=4 blocks/second, direction=cw.",
-                "The normal spiral corners are chunk centers: (0,0)->(spacing,0)->(spacing,spacing)->(-spacing,spacing)->(-spacing,-spacing)->...",
+                "Targets are chosen by spatial locality (nearest unsearched chunk around the player) to avoid jumping back and forth between distant spiral corners on a ragged frontier.",
                 "Requires Xaero's World Map to be installed and creative flight permission (mayFly)."
         );
     }
