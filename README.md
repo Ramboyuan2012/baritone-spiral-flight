@@ -8,11 +8,12 @@
 >
 > - **Download:** [release/baritone-26.3-spiral-fabric.jar](release/baritone-26.3-spiral-fabric.jar)
 > - **Usage and parameters:** [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md)
-> - **Modified files:** `src/main/java/baritone/process/SpiralFlightProcess.java` (new), `src/main/java/baritone/command/defaults/SpiralCommand.java` (new), and `src/main/java/baritone/command/defaults/DefaultCommands.java` (registration).
+> - **Auto-explore update:** `#autospiral <outerRadiusChunks> [spacingChunks] [Y] [speed] [cw|ccw]` reads Xaero's World Map surface files in a background thread. It scans all 16x16 chunks in the target square in unit-square-spiral order. For the next 125 scanned chunks, if more than 75% are not mapped by Xaero it keeps flying the normal spiral; otherwise it flies to the center of the next unmapped chunk. See [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md) for the full rules and caveats (it detects saved Xaero data, not currently loaded server chunks).
+> - **Modified / added files:** `SpiralFlightProcess.java`, `SpiralExploreProcess.java`, `XaeroSurfaceMap.java`, `SpiralCommand.java`, `SpiralExploreCommand.java`, and `DefaultCommands.java` (registration).
 >
-> Status: compiled and packaged successfully; not yet test-flown in-game. Use at your own risk.
+> Status: compiled and packaged successfully; the read-only Xaero surface parser was verified against region files from the installed Xaero World Map 1.47.2, and the scan geometry was simulated. It has not yet been flight-tested in-game. Use at your own risk.
 >
-> Quick command example: `#spiral 12` (outer radius 12 chunks, spacing 3 chunks, clockwise, current Y, 4 blocks/s). Read [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md) for parameter details.
+> Quick command examples: `#spiral 12` for the manual square spiral, or `#autospiral 48` for Xaero-driven automatic exploration. Read [SPIRAL-FLIGHT.md](SPIRAL-FLIGHT.md) for parameter details.
 
 ---
 
