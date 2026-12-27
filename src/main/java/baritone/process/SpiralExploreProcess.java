@@ -35,16 +35,17 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Creative-flight exploration driven by the saved chunks in Xaero's World Map.
  * <p>
- * The square [-R, R]^2 is split into small {@link #TILE_WIDTH_CHUNKS}-chunk
- * tiles. The tiles are visited in a snake (boustrophedon) order over the tile
- * grid, and inside each tile the unsearched stretches are swept in horizontal
- * rows {@link #ROW_SPACING_CHUNKS} (8) chunks apart. Because the tiles are
- * small, the flight turns around every tile instead of running in a straight
- * line across the whole square.
+ * Instead of sweeping a spiral or a lawnmower pattern, the bot traces the
+ * <b>actual outer boundary</b> of the already-searched area (the connected
+ * region around the player). One lap flies a closed contour around that
+ * boundary; the contour is offset {@link #OUTLINE_OFFSET_CHUNKS} chunks
+ * outward so the 9x9 per-second footprint grows the searched area by roughly
+ * 8 chunks per lap. After a lap the boundary is traced again, and so on.
  * <p>
- * The tile plan is built on the background thread from Xaero's files plus the
- * in-memory capture prediction, and handed to the client thread as an
- * immutable {@link TilePlan}.
+ * The boundary is traced with Moore-neighbour tracing on the chunk grid on the
+ * background thread (Xaero surface tiles + the in-memory visited overlay).
+ * Already-searched interior is never crossed. Tracing stops being useful once
+ * the boundary reaches the edge of the requested square.
  */
 public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
@@ -52,10 +53,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     public static final double BLOCKS_PER_CHUNK = 16.0;
     public static final int CAPTURE_RADIUS_CHUNKS = 4;
     public static final int CAPTURE_INTERVAL_TICKS = 20;
-    /** Distance between neighbouring sweep rows in chunks: 9x9 footprint minus 1 chunk of overlap. */
-    public static final int ROW_SPACING_CHUNKS = 2 * CAPTURE_RADIUS_CHUNKS;
-    /** Side of one work tile in chunks. Small enough to turn back often. */
-    public static final int TILE_WIDTH_CHUNKS = 16;
+    /** The traced boundary is pushed this many chunks outward before flying it. */
+    public static final int OUTLINE_OFFSET_CHUNKS = CAPTURE_RADIUS_CHUNKS;
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
     private static final long SCAN_REFRESH_MS = 180L;
@@ -68,9 +67,9 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private volatile int playerChunkX;
     private volatile int playerChunkZ;
     private volatile Set<Long> visitedChunks = ConcurrentHashMap.newKeySet();
-    /** Tile ordinal the client wants planned. The scanner rebuilds its plan when this changes. */
-    private volatile long requestedTile = -1L;
-    private volatile TilePlan tilePlan;
+    /** Request serial written by the client; the scanner builds a new outline when it changes. */
+    private volatile long outlineRequestId;
+    private volatile OutlinePlan outlinePlan;
     private volatile String scanError;
     private volatile String phase = "idle";
 
@@ -83,20 +82,12 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private Path gameDirectory;
 
     // Accessed only on the client thread.
-    private long tileCount;
-    private int tilesPerSide;
-    private long sweepTile;
-    private int sweepTileRow;
-    private int sweepDir;
-    private int[] intervalLo = new int[0];
-    private int[] intervalHi = new int[0];
-    private int intervalCount;
-    private int intervalCursor;
-    private boolean rowLoaded;
+    private long outlineRequestSerial;
+    private long outlineAwaitId = -1L;
+    private int waypointIndex;
     private boolean hasFlyTarget;
     private int flyTargetChunkX;
     private int flyTargetChunkZ;
-    private boolean flyTargetPartialLeg;
     private int ticksUntilNextCapture;
     private Thread scannerThread;
 
@@ -146,22 +137,13 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.clockwise = clockwise;
         this.gameDirectory = gameDirectory;
         this.visitedChunks = ConcurrentHashMap.newKeySet();
-        long side = (long) outerRadiusChunks * 2L + 1L;
-        this.tilesPerSide = (int) ((side + TILE_WIDTH_CHUNKS - 1L) / TILE_WIDTH_CHUNKS);
-        this.tileCount = (long) tilesPerSide * (long) tilesPerSide;
-        this.sweepTile = 0L;
-        this.sweepTileRow = 0;
-        this.sweepDir = 1;
-        this.intervalLo = new int[0];
-        this.intervalHi = new int[0];
-        this.intervalCount = 0;
-        this.intervalCursor = 0;
-        this.rowLoaded = false;
+        this.outlineRequestSerial = 0L;
+        this.outlineAwaitId = -1L;
+        this.outlineRequestId = 0L;
+        this.outlinePlan = null;
+        this.waypointIndex = 0;
         this.hasFlyTarget = false;
-        this.flyTargetPartialLeg = false;
         this.ticksUntilNextCapture = 0;
-        this.requestedTile = -1L;
-        this.tilePlan = null;
         this.scanError = null;
         this.phase = "waiting for Xaero scan";
         this.mapDirectory = "(not located yet)";
@@ -172,42 +154,10 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         scannerThread.start();
     }
 
-    // ---- tile geometry (tile indices are derived from the snake-ordered ordinal) ----
-
-    private int tileTz(long ordinal) {
-        return (int) (ordinal / tilesPerSide);
-    }
-
-    private int tileTx(long ordinal) {
-        long tz = ordinal / tilesPerSide;
-        int pos = (int) (ordinal % tilesPerSide);
-        return (tz & 1L) == 0L ? pos : tilesPerSide - 1 - pos;
-    }
-
-    private int tileXStart(int tx) {
-        long x = -(long) outerRadiusChunks + (long) tx * TILE_WIDTH_CHUNKS;
-        return (int) Math.max((long) -outerRadiusChunks, x);
-    }
-
-    private int tileXEnd(int tx) {
-        long x = -(long) outerRadiusChunks + (long) tx * TILE_WIDTH_CHUNKS + TILE_WIDTH_CHUNKS - 1L;
-        return (int) Math.min((long) outerRadiusChunks, x);
-    }
-
-    private int tileZStart(int tz) {
-        long z = -(long) outerRadiusChunks + (long) tz * TILE_WIDTH_CHUNKS;
-        return (int) Math.max((long) -outerRadiusChunks, z);
-    }
-
-    private int tileZEnd(int tz) {
-        long z = -(long) outerRadiusChunks + (long) tz * TILE_WIDTH_CHUNKS + TILE_WIDTH_CHUNKS - 1L;
-        return (int) Math.min((long) outerRadiusChunks, z);
-    }
-
     private void scanLoop(int workerGeneration) {
         XaeroSurfaceMap map = null;
         int consecutiveErrors = 0;
-        long lastPlannedTile = -1L;
+        long lastPlannedRequest = -1L;
         while (active && generation == workerGeneration && !Thread.currentThread().isInterrupted()) {
             try {
                 if (map == null) {
@@ -215,12 +165,12 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                     mapDirectory = map.directory().toString();
                 }
                 map.beginScan();
-                long requested = requestedTile;
-                if (requested >= 0L && requested < tileCount && requested != lastPlannedTile) {
-                    TilePlan plan = buildTilePlan(map, visitedChunks, workerGeneration, requested);
+                long requested = outlineRequestId;
+                if (requested > 0L && requested != lastPlannedRequest) {
+                    OutlinePlan plan = buildOutlinePlan(map, visitedChunks, workerGeneration, requested);
                     if (active && generation == workerGeneration) {
-                        tilePlan = plan;
-                        lastPlannedTile = requested;
+                        outlinePlan = plan;
+                        lastPlannedRequest = requested;
                     }
                 }
                 scanError = null;
@@ -247,87 +197,188 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         }
     }
 
-    /**
-     * Builds the per-row missing-interval plan for one tile.
-     */
-    private TilePlan buildTilePlan(XaeroSurfaceMap map, Set<Long> visited, int workerGeneration, long ordinal) {
-        int tx = tileTx(ordinal);
-        int tz = tileTz(ordinal);
-        int xs = tileXStart(tx);
-        int xe = tileXEnd(tx);
-        int zs = tileZStart(tz);
-        int ze = tileZEnd(tz);
-        int rows = (ze - zs + 1 + 7) / 8;
-        int[] zCenters = new int[rows];
-        int[][] lo = new int[rows][];
-        int[][] hi = new int[rows][];
-        for (int k = 0; k < rows; k++) {
-            int zCenter = zs + 4 + 8 * k;
-            zCenters[k] = zCenter;
-            int zLo = Math.max(-outerRadiusChunks, zCenter - CAPTURE_RADIUS_CHUNKS);
-            int zHi = Math.min(outerRadiusChunks, zCenter + CAPTURE_RADIUS_CHUNKS);
-            List<int[]> intervals = new ArrayList<>();
-            boolean inRun = false;
-            int runStart = 0;
-            for (int x = xs; x <= xe; x++) {
-                boolean missing = false;
-                for (int z = zLo; z <= zHi; z++) {
-                    if (isUnsearched(map, visited, x, z)) {
-                        missing = true;
-                        break;
-                    }
-                }
-                if (missing) {
-                    if (!inRun) {
-                        inRun = true;
-                        runStart = x;
-                    }
-                } else if (inRun) {
-                    intervals.add(new int[]{runStart, x - 1});
-                    inRun = false;
-                }
-            }
-            if (inRun) {
-                intervals.add(new int[]{runStart, xe});
-            }
-            List<int[]> merged = new ArrayList<>();
-            for (int[] iv : intervals) {
-                if (!merged.isEmpty()) {
-                    int[] last = merged.get(merged.size() - 1);
-                    if (iv[0] - last[1] <= 2 * CAPTURE_RADIUS_CHUNKS) {
-                        last[1] = Math.max(last[1], iv[1]);
-                        continue;
-                    }
-                }
-                merged.add(new int[]{iv[0], iv[1]});
-            }
-            int[] thisLo = new int[merged.size()];
-            int[] thisHi = new int[merged.size()];
-            for (int i = 0; i < merged.size(); i++) {
-                thisLo[i] = merged.get(i)[0];
-                thisHi[i] = merged.get(i)[1];
-            }
-            lo[k] = thisLo;
-            hi[k] = thisHi;
-        }
-        return new TilePlan(workerGeneration, ordinal, zCenters, lo, hi);
-    }
-
-    private boolean isUnsearched(XaeroSurfaceMap map, Set<Long> visited, int chunkX, int chunkZ) {
+    private boolean isSearched(XaeroSurfaceMap map, Set<Long> visited, int chunkX, int chunkZ) throws java.io.IOException {
         if (Math.max(Math.abs((long) chunkX), Math.abs((long) chunkZ)) > outerRadiusChunks) {
             return false;
         }
         long key = XaeroSurfaceMap.pack(chunkX, chunkZ);
         if (visited.contains(key)) {
-            return false;
+            return true;
         }
-        try {
-            return !map.isMapped(chunkX, chunkZ);
-        } catch (java.io.IOException e) {
-            // The outer catch in scanLoop handles repeated scan errors; treat
-            // this cell as not a candidate for this pass.
-            return false;
+        return map.isMapped(chunkX, chunkZ);
+    }
+
+    /**
+     * Traces the outer boundary of the searched component that contains the
+     * start cell. Returns the boundary cells in traversal order (the start cell
+     * is included once, not repeated at the end).
+     */
+    private List<int[]> traceBoundary(XaeroSurfaceMap map, Set<Long> visited, int startX, int startZ, int outX, int outZ) throws java.io.IOException {
+        // Clockwise order, starting east (x right, z down).
+        final int[] orderX = {1, 1, 0, -1, -1, -1, 0, 1};
+        final int[] orderZ = {0, 1, 1, 1, 0, -1, -1, -1};
+        List<int[]> points = new ArrayList<>();
+        points.add(new int[]{startX, startZ});
+        int cx = startX;
+        int cz = startZ;
+        int bx = startX + outX;
+        int bz = startZ + outZ;
+        long side = (long) outerRadiusChunks * 2L + 1L;
+        long maxSteps = side * side;
+        for (long step = 0L; step < maxSteps; step++) {
+            int backIndex = -1;
+            for (int i = 0; i < 8; i++) {
+                if (orderX[i] == bx - cx && orderZ[i] == bz - cz) {
+                    backIndex = i;
+                    break;
+                }
+            }
+            if (backIndex < 0) {
+                break;
+            }
+            boolean moved = false;
+            for (int k = 1; k <= 8; k++) {
+                int ni = (backIndex + k) & 7;
+                int nx = cx + orderX[ni];
+                int nz = cz + orderZ[ni];
+                if (isSearched(map, visited, nx, nz)) {
+                    int pi = (ni + 7) & 7;
+                    bx = cx + orderX[pi];
+                    bz = cz + orderZ[pi];
+                    cx = nx;
+                    cz = nz;
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) {
+                break;
+            }
+            if (cx == startX && cz == startZ) {
+                break;
+            }
+            points.add(new int[]{cx, cz});
         }
+        return points;
+    }
+
+    /** Drops boundary points that lie on a straight run; keeps only corners. */
+    private static List<int[]> simplifyContour(List<int[]> contour) {
+        int n = contour.size();
+        if (n < 3) {
+            return new ArrayList<>(contour);
+        }
+        List<int[]> out = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            int[] prev = contour.get((i - 1 + n) % n);
+            int[] cur = contour.get(i);
+            int[] next = contour.get((i + 1) % n);
+            int d1x = cur[0] - prev[0];
+            int d1z = cur[1] - prev[1];
+            int d2x = next[0] - cur[0];
+            int d2z = next[1] - cur[1];
+            if (Integer.signum(d1x) != Integer.signum(d2x) || Integer.signum(d1z) != Integer.signum(d2z)) {
+                out.add(cur);
+            }
+        }
+        return out.isEmpty() ? new ArrayList<>(contour) : out;
+    }
+
+    /**
+     * Pushes the contour outward by {@code offset} chunks along its local
+     * outward normal. With the traversal direction produced by
+     * {@link #traceBoundary} the outward normal of a step (tx, tz) is (tz, -tx).
+     */
+    private List<int[]> offsetContour(List<int[]> contour, int offset) {
+        int n = contour.size();
+        if (n < 3) {
+            return new ArrayList<>(contour);
+        }
+        List<int[]> out = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            int[] prev = contour.get((i - 1 + n) % n);
+            int[] cur = contour.get(i);
+            int[] next = contour.get((i + 1) % n);
+            double tx = next[0] - prev[0];
+            double tz = next[1] - prev[1];
+            double len = Math.hypot(tx, tz);
+            if (len < 1.0E-9) {
+                continue;
+            }
+            double nx = tz / len;
+            double nz = -tx / len;
+            int ox = (int) Math.round(cur[0] + nx * offset);
+            int oz = (int) Math.round(cur[1] + nz * offset);
+            ox = Math.max(-outerRadiusChunks, Math.min(outerRadiusChunks, ox));
+            oz = Math.max(-outerRadiusChunks, Math.min(outerRadiusChunks, oz));
+            if (!out.isEmpty() && out.get(out.size() - 1)[0] == ox && out.get(out.size() - 1)[1] == oz) {
+                continue;
+            }
+            out.add(new int[]{ox, oz});
+        }
+        if (out.size() >= 2 && out.get(0)[0] == out.get(out.size() - 1)[0] && out.get(0)[1] == out.get(out.size() - 1)[1]) {
+            out.remove(out.size() - 1);
+        }
+        return out.size() < 3 ? new ArrayList<>(contour) : out;
+    }
+
+    /**
+     * Builds one contour lap: find a boundary point of the searched component
+     * around the player, trace its outer boundary, simplify it, and offset it
+     * outward so the next flight expands the searched area by ~8 chunks.
+     */
+    private OutlinePlan buildOutlinePlan(XaeroSurfaceMap map, Set<Long> visited, int workerGeneration, long requestId) throws java.io.IOException {
+        int pcx = playerChunkX;
+        int pcz = playerChunkZ;
+        // Pick the boundary point that is farthest along the four axial rays
+        // from the player; a far point is most likely on the outer boundary
+        // rather than inside a small hole.
+        int[] dxs = {-1, 1, 0, 0};
+        int[] dzs = {0, 0, -1, 1};
+        int bestX = pcx;
+        int bestZ = pcz;
+        int bestDx = 1;
+        int bestDz = 0;
+        int bestDist = -1;
+        for (int i = 0; i < 4; i++) {
+            int x = pcx;
+            int z = pcz;
+            int d = 0;
+            while (isSearched(map, visited, x + dxs[i], z + dzs[i])) {
+                x += dxs[i];
+                z += dzs[i];
+                d++;
+            }
+            if (d > bestDist) {
+                bestDist = d;
+                bestX = x;
+                bestZ = z;
+                bestDx = dxs[i];
+                bestDz = dzs[i];
+            }
+        }
+        List<int[]> contour = traceBoundary(map, visited, bestX, bestZ, bestDx, bestDz);
+        boolean finished = true;
+        int r = outerRadiusChunks;
+        for (int[] p : contour) {
+            if (Math.max(Math.abs(p[0]), Math.abs(p[1])) != r) {
+                finished = false;
+                break;
+            }
+        }
+        if (finished) {
+            return new OutlinePlan(workerGeneration, requestId, new int[0], new int[0], true);
+        }
+        List<int[]> simplified = simplifyContour(contour);
+        List<int[]> waypoints = offsetContour(simplified, OUTLINE_OFFSET_CHUNKS);
+        int count = waypoints.size();
+        int[] wx = new int[count];
+        int[] wz = new int[count];
+        for (int i = 0; i < count; i++) {
+            wx[i] = waypoints.get(i)[0];
+            wz[i] = waypoints.get(i)[1];
+        }
+        return new OutlinePlan(workerGeneration, requestId, wx, wz, false);
     }
 
     private void stopWorker() {
@@ -389,101 +440,51 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             boolean arrived = flyToward(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, speedPerTick);
             if (arrived) {
                 hasFlyTarget = false;
-                onTargetArrived();
+                waypointIndex++;
             }
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
-        return advanceSweep(player, pos, pcx, speedPerTick);
+        return advanceOutline(player, pos, speedPerTick);
     }
 
-    /**
-     * Called when the current flight target is reached. A "partial leg" (from
-     * inside an interval to its nearer end) does not finish the interval: the
-     * next decision will fly to the other end and cover the rest.
-     */
-    private void onTargetArrived() {
-        boolean partial = flyTargetPartialLeg;
-        flyTargetPartialLeg = false;
-        if (!partial) {
-            intervalCursor += sweepDir;
-        }
-    }
-
-    private PathingCommand advanceSweep(LocalPlayer player, Vec3 pos, int pcx, double speedPerTick) {
-        while (true) {
-            if (sweepTile >= tileCount) {
-                complete();
-                return null;
-            }
-            TilePlan plan = tilePlan;
-            if (plan == null || plan.generation != generation || plan.tileOrdinal != sweepTile) {
-                requestedTile = sweepTile;
-                phase = String.format(Locale.ROOT, "scanning tile %d/%d", sweepTile + 1, tileCount);
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
-            }
-            if (!rowLoaded) {
-                if (sweepTileRow >= plan.lo.length) {
-                    // Tile finished, move to the next tile (snake order).
-                    sweepTile++;
-                    sweepTileRow = 0;
-                    rowLoaded = false;
-                    requestedTile = sweepTile;
-                    continue;
-                }
-                intervalLo = plan.lo[sweepTileRow];
-                intervalHi = plan.hi[sweepTileRow];
-                intervalCount = intervalLo.length;
-                if (intervalCount == 0) {
-                    // This row band is fully covered; try the next row.
-                    sweepTileRow++;
-                    rowLoaded = false;
-                    continue;
-                }
-                rowLoaded = true;
-                int xs = tileXStart(tileTx(sweepTile));
-                int xe = tileXEnd(tileTx(sweepTile));
-                int sFirst = Math.max(xs, intervalLo[0] - CAPTURE_RADIUS_CHUNKS);
-                int eLast = Math.min(xe, intervalHi[intervalCount - 1] + CAPTURE_RADIUS_CHUNKS);
-                sweepDir = Math.abs((long) pcx - sFirst) <= Math.abs((long) pcx - eLast) ? 1 : -1;
-                intervalCursor = sweepDir > 0 ? 0 : intervalCount - 1;
-            }
-            if (intervalCursor < 0 || intervalCursor >= intervalCount) {
-                sweepTileRow++;
-                rowLoaded = false;
-                continue;
-            }
-            int index = intervalCursor;
-            int zCenter = plan.zCenters[sweepTileRow];
-            int xs = tileXStart(tileTx(sweepTile));
-            int xe = tileXEnd(tileTx(sweepTile));
-            int s = Math.max(xs, intervalLo[index] - CAPTURE_RADIUS_CHUNKS);
-            int e = Math.min(xe, intervalHi[index] + CAPTURE_RADIUS_CHUNKS);
-            int targetX;
-            boolean partial;
-            if (pcx <= s) {
-                targetX = e;
-                partial = false;
-            } else if (pcx >= e) {
-                targetX = s;
-                partial = false;
-            } else {
-                partial = true;
-                targetX = (pcx - s <= e - pcx) ? s : e;
-            }
-            flyTargetChunkX = targetX;
-            flyTargetChunkZ = zCenter;
-            hasFlyTarget = true;
-            flyTargetPartialLeg = partial;
-            phase = String.format(Locale.ROOT, "sweeping tile %d/%d row %d/%d %s, interval %d/%d, target chunk (%d,%d)", sweepTile + 1, tileCount, sweepTileRow + 1, plan.lo.length, sweepDir > 0 ? "+x" : "-x", index + 1, intervalCount, targetX, zCenter);
-            boolean arrived = flyToward(player, pos, targetX * 16.0 + 8.0, zCenter * 16.0 + 8.0, speedPerTick);
-            if (arrived) {
-                hasFlyTarget = false;
-                onTargetArrived();
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
-            }
+    private PathingCommand advanceOutline(LocalPlayer player, Vec3 pos, double speedPerTick) {
+        if (outlineAwaitId < 0L) {
+            outlineAwaitId = ++outlineRequestSerial;
+            outlineRequestId = outlineAwaitId;
+            phase = "requesting boundary outline scan";
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
+        OutlinePlan plan = outlinePlan;
+        if (plan == null || plan.generation != generation || plan.requestId != outlineAwaitId) {
+            outlineRequestId = outlineAwaitId;
+            phase = "tracing explored-area boundary";
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        if (plan.finished) {
+            complete();
+            return null;
+        }
+        if (waypointIndex >= plan.wx.length) {
+            // Lap done: trace the grown boundary again for the next lap.
+            outlineAwaitId = ++outlineRequestSerial;
+            outlineRequestId = outlineAwaitId;
+            waypointIndex = 0;
+            phase = "outline lap complete, tracing next boundary";
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        int targetX = plan.wx[waypointIndex];
+        int targetZ = plan.wz[waypointIndex];
+        flyTargetChunkX = targetX;
+        flyTargetChunkZ = targetZ;
+        hasFlyTarget = true;
+        phase = String.format(Locale.ROOT, "outlining boundary, waypoint %d/%d, target chunk (%d,%d)", waypointIndex + 1, plan.wx.length, targetX, targetZ);
+        boolean arrived = flyToward(player, pos, targetX * 16.0 + 8.0, targetZ * 16.0 + 8.0, speedPerTick);
+        if (arrived) {
+            hasFlyTarget = false;
+            waypointIndex++;
+        }
+        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
 
     /**
@@ -541,7 +542,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
     private void complete() {
         stop(true);
-        logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: swept square radius %d chunks in %d tiles, no unsearched surface chunks remain.", outerRadiusChunks, tileCount));
+        logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: outlined square radius %d chunks, the explored boundary reached the square border.", outerRadiusChunks));
     }
 
     private void stop(boolean zeroVelocity) {
@@ -561,26 +562,21 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         if (!active) {
             return "Auto spiral exploration is not running";
         }
-        TilePlan plan = tilePlan;
+        OutlinePlan plan = outlinePlan;
         String planState;
         if (scanError != null) {
             planState = "ERROR " + scanError;
-        } else if (plan == null || plan.generation != generation || plan.tileOrdinal != sweepTile) {
-            planState = "waiting for tile scan";
+        } else if (plan == null || plan.generation != generation || plan.requestId != outlineAwaitId) {
+            planState = "waiting for boundary trace";
         } else {
-            int tx = tileTx(sweepTile);
-            int tz = tileTz(sweepTile);
-            int rowIndex = Math.min(sweepTileRow, plan.lo.length - 1);
-            int zc = plan.lo.length == 0 ? 0 : plan.zCenters[Math.max(0, rowIndex)];
-            int nIntervals = plan.lo.length == 0 ? 0 : plan.lo[Math.max(0, rowIndex)].length;
-            planState = String.format(Locale.ROOT, "tile=%d/%d (tx=%d,tz=%d) row=%d/%d z=%d intervals=%d cursor=%d dir=%s", sweepTile + 1, tileCount, tx, tz, sweepTileRow + 1, plan.lo.length, zc, nIntervals, intervalCursor, sweepDir > 0 ? "+x" : "-x");
+            planState = String.format(Locale.ROOT, "outline waypoint=%d/%d%s", Math.min(waypointIndex + 1, Math.max(plan.wx.length, 1)), plan.wx.length, plan.finished ? " (border reached)" : "");
         }
         String target = "(none)";
         if (hasFlyTarget) {
             target = String.format(Locale.ROOT, "chunk center=(%.0f, %.0f) block", flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0);
         }
-        return String.format(Locale.ROOT, "Auto spiral: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, tileWidth=%d chunks, rowSpacing=%d chunks, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
-                phase, planState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, TILE_WIDTH_CHUNKS, ROW_SPACING_CHUNKS, outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
+        return String.format(Locale.ROOT, "Auto spiral: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, outlineOffset=%d chunks, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
+                phase, planState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, OUTLINE_OFFSET_CHUNKS, outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
                 altitude, speedBlocksPerSecond, clockwise ? "cw" : "ccw", mapDirectory);
     }
 
@@ -609,19 +605,19 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         return "Xaero Auto-Explore Spiral";
     }
 
-    private static final class TilePlan {
+    private static final class OutlinePlan {
         final int generation;
-        final long tileOrdinal;
-        final int[] zCenters;
-        final int[][] lo;
-        final int[][] hi;
+        final long requestId;
+        final int[] wx;
+        final int[] wz;
+        final boolean finished;
 
-        TilePlan(int generation, long tileOrdinal, int[] zCenters, int[][] lo, int[][] hi) {
+        OutlinePlan(int generation, long requestId, int[] wx, int[] wz, boolean finished) {
             this.generation = generation;
-            this.tileOrdinal = tileOrdinal;
-            this.zCenters = zCenters;
-            this.lo = lo;
-            this.hi = hi;
+            this.requestId = requestId;
+            this.wx = wx;
+            this.wz = wz;
+            this.finished = finished;
         }
     }
 }

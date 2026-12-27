@@ -115,8 +115,8 @@ public class SpiralExploreCommand extends Command {
         explore.start(requestedOuter, spacing, altitude, speed, clockwise, ctx.minecraft().gameDirectory.toPath());
         logDirect(String.format(
                 Locale.ROOT,
-                "Auto spiral started: Xaero surface map; sweep square radius=%d chunks (%d chunks), outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s. %d-chunk tiles in snake order, rows every %d chunks; Xaero-searched rows/intervals are skipped. Use #stop to stop or #autospiral status to check.",
-                effectiveOuter, total, effectiveOuter, rings, altitude, speed, clockwise ? "cw" : "ccw", SpiralExploreProcess.TILE_WIDTH_CHUNKS, SpiralExploreProcess.ROW_SPACING_CHUNKS
+                "Auto spiral started: Xaero surface map; outline-surround sweep of square radius=%d chunks (%d chunks), outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s. Each lap traces the explored-area boundary offset %d chunks outward (~8 chunks grown per lap). Use #stop to stop or #autospiral status to check.",
+                effectiveOuter, total, effectiveOuter, rings, altitude, speed, clockwise ? "cw" : "ccw", SpiralExploreProcess.OUTLINE_OFFSET_CHUNKS
         ));
         if (effectiveOuter != requestedOuter) {
             logDirect(String.format(Locale.ROOT, "Note: outerRadius was rounded down from %d to %d chunks to keep whole spiral rings.", requestedOuter, effectiveOuter));
@@ -141,8 +141,8 @@ public class SpiralExploreCommand extends Command {
     public List<String> getLongDesc() {
         return Arrays.asList(
                 "Reads Xaero World Map surface files in a background thread and controls creative flight to explore unsearched 16x16 chunks.",
-                "It splits the square [-outerRadius, +outerRadius] into 16-chunk tiles visited in snake order; inside each tile, horizontal rows 8 chunks apart alternate left-to-right and right-to-left, so the bot turns around every tile instead of flying straight across the square.",
-                "Each tile is scanned from Xaero's files first; runs of already-searched chunks, fully-searched rows and fully-searched tiles are skipped instead of being flown again.",
+                "It traces the actual outer boundary of the already-searched area (the connected region around the player) with Moore-neighbour tracing on the chunk grid, one closed lap at a time, then traces the grown boundary again.",
+                "The boundary is offset 4 chunks outward before flying it, so the 9x9 per-second footprint grows the explored area by about 8 chunks per lap. Already-searched interior is never swept again.",
                 "Recently entered chunks are overlaid as searched so Xaero's disk-write delay does not cause immediate revisits. Cave map data is ignored.",
                 "",
                 "Usage:",
@@ -151,7 +151,7 @@ public class SpiralExploreCommand extends Command {
                 "> autospiral stop",
                 "",
                 "outerRadiusChunks and spacingChunks must be positive whole numbers of chunks (1 chunk = 16 blocks).",
-                "There is no scan-area/chunk-count cap; rows are planned one at a time on the worker thread.",
+                "There is no scan-area/chunk-count cap; one boundary lap is traced at a time on the worker thread.",
                 "Defaults: spacing=3 chunks, altitude=current Y, speed=4 blocks/second, direction=cw.",
                 "Requires Xaero's World Map to be installed and creative flight permission (mayFly)."
         );

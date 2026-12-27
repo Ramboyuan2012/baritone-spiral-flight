@@ -1,1 +1,1 @@
-375dd0bbc3fef362fd33bb35497e2faf9edb36c17094f6ba70b15fb461d775f3  baritone-26.3-spiral-fabric.jar
+4c2a5dd22c609b6dca328ca19d7d5ab98bd72e96444fceaf0b6dcbca706c3313  baritone-26.3-spiral-fabric.jar
