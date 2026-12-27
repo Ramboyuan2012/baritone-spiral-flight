@@ -35,17 +35,20 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * The background worker reads Xaero's surface region files. Chunk coordinates
  * are ordered as a unit-step square spiral over the square [-R, R]^2, but
- * movement targets are chosen by <b>spatial locality</b>: the nearest unsearched
- * chunk around the player is preferred, which prevents the ragged frontier from
- * making the bot jump back and forth between distant spiral corners.
+ * movement targets are chosen by <b>spatial locality with sweep momentum</b>:
+ * the bot advances the current row at a fixed {@link #SWEEP_STRIDE_CHUNKS}
+ * stride, prefers the nearest unsearched chunk in a forward cone, and only
+ * turns to a different direction when the forward frontier runs out. This
+ * tiles consecutive 9x9 footprints with a one-chunk overlap and avoids both
+ * long cross-region commutes and re-walking already-covered ground.
  * <p>
  * For the next {@link #LOOKAHEAD_CHUNKS} spiral chunks after the frontier
  * pointer:
  * <ul>
  *     <li>if more than 75% are unsearched, the bot keeps flying without a
  *     dwell (the 9x9 per-second footprint covers the frontier band);</li>
- *     <li>otherwise it flies to the nearest unsearched chunk and dwells there
- *     for one second so the centered 9x9 square is actually captured.</li>
+ *     <li>otherwise it flies to the next stride point and dwells there for
+ *     one second so the centered 9x9 square is actually captured.</li>
  * </ul>
  * Dense/sparse switching uses hysteresis to avoid rapid flapping on a ragged
  * frontier.
@@ -60,6 +63,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     public static final int LOCAL_SEARCH_RADIUS_CHUNKS = 64;
     public static final int DENSE_ENTER_PERCENT = 75;
     public static final int DENSE_EXIT_PERCENT = 60;
+    public static final int SWEEP_STRIDE_CHUNKS = 8;
+    private static final double FORWARD_CONE_MIN_DOT = 0.5;
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
     private static final long SCAN_REFRESH_MS = 180L;
@@ -75,6 +80,9 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private volatile String mapDirectory = "(not located yet)";
     private volatile int playerChunkX;
     private volatile int playerChunkZ;
+    private volatile double sweepHeadingX;
+    private volatile double sweepHeadingZ;
+    private volatile boolean haveSweepHeading;
 
     private int outerRadiusChunks;
     private int spacingChunks;
@@ -152,6 +160,9 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         // before the command is used. Take the first 9x9 sample immediately.
         this.ticksUntilNextCapture = 0;
         this.denseMode = false;
+        this.sweepHeadingX = 0.0;
+        this.sweepHeadingZ = 0.0;
+        this.haveSweepHeading = false;
         this.phase = "waiting for Xaero scan";
         this.snapshot = null;
         this.mapDirectory = "(not located yet)";
@@ -262,33 +273,41 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                     }
                 }
 
-                // Spatial-locality target: the nearest unsearched chunk around
-                // the player, searched in expanding Chebyshev rings. This keeps
-                // movement local and prevents ragged-edge corner hopping.
+                // Spatial-locality target selection, in three tiers so the bot
+                // sweeps the frontier in long forward rows instead of hopping
+                // between distant corners or re-walking already-covered land:
+                //   1. continue the current row at a fixed stride so consecutive
+                //      9x9 footprints tile with only a one-chunk overlap
+                //      (stopping at the nearest missing chunk would only move
+                //      5 chunks and waste almost half of each footprint);
+                //   2. otherwise prefer the nearest missing chunk inside a
+                //      forward 60-degree cone, keeping the sweep moving ahead;
+                //   3. otherwise turn to the nearest missing chunk anywhere.
                 long localTarget = -1L;
                 int localDistance = Integer.MAX_VALUE;
                 if (nextMissing != -1L) {
                     int pcx = playerChunkX;
                     int pcz = playerChunkZ;
-                    outer:
-                    for (int r = 0; r <= LOCAL_SEARCH_RADIUS_CHUNKS; r++) {
-                        for (int dx = -r; dx <= r; dx++) {
-                            for (int dz : new int[]{-r, r}) {
-                                if (testLocalCandidate(map, visited, pcx + dx, pcz + dz)) {
-                                    localTarget = spiralIndex(pcx + dx, pcz + dz);
-                                    localDistance = r;
-                                    break outer;
-                                }
-                            }
+                    if (haveSweepHeading) {
+                        int ax = pcx + (int) Math.rint(sweepHeadingX * SWEEP_STRIDE_CHUNKS);
+                        int az = pcz + (int) Math.rint(sweepHeadingZ * SWEEP_STRIDE_CHUNKS);
+                        if ((ax != pcx || az != pcz) && isUnsearched(map, visited, ax, az)) {
+                            localTarget = spiralIndex(ax, az);
+                            localDistance = SWEEP_STRIDE_CHUNKS;
                         }
-                        for (int dz = -(r - 1); dz <= (r - 1); dz++) {
-                            for (int dx : new int[]{-r, r}) {
-                                if (testLocalCandidate(map, visited, pcx + dx, pcz + dz)) {
-                                    localTarget = spiralIndex(pcx + dx, pcz + dz);
-                                    localDistance = r;
-                                    break outer;
-                                }
-                            }
+                    }
+                    if (localTarget == -1L && haveSweepHeading) {
+                        localTarget = nearestMissing(map, visited, pcx, pcz, sweepHeadingX, sweepHeadingZ, FORWARD_CONE_MIN_DOT);
+                        if (localTarget != -1L) {
+                            long key = chunkAt(localTarget);
+                            localDistance = chebyshev(pcx, pcz, XaeroSurfaceMap.unpackX(key), XaeroSurfaceMap.unpackZ(key));
+                        }
+                    }
+                    if (localTarget == -1L) {
+                        localTarget = nearestMissing(map, visited, pcx, pcz, 0.0, 0.0, -2.0);
+                        if (localTarget != -1L) {
+                            long key = chunkAt(localTarget);
+                            localDistance = chebyshev(pcx, pcz, XaeroSurfaceMap.unpackX(key), XaeroSurfaceMap.unpackZ(key));
                         }
                     }
                 }
@@ -319,7 +338,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         }
     }
 
-    private boolean testLocalCandidate(XaeroSurfaceMap map, Set<Long> visited, int chunkX, int chunkZ) {
+    private boolean isUnsearched(XaeroSurfaceMap map, Set<Long> visited, int chunkX, int chunkZ) {
         if (Math.max(Math.abs((long) chunkX), Math.abs((long) chunkZ)) > outerRadiusChunks) {
             return false;
         }
@@ -334,6 +353,46 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             // candidate for this pass.
             return false;
         }
+    }
+
+    /**
+     * Nearest unsearched chunk around (pcx,pcz), searched in expanding
+     * Chebyshev rings. When {@code minDot > -1}, only candidates whose unit
+     * direction from the player dots at least {@code minDot} against
+     * ({@code coneX},{@code coneZ}) are considered; this keeps the sweep
+     * moving forward instead of doubling back over covered ground.
+     */
+    private long nearestMissing(XaeroSurfaceMap map, Set<Long> visited, int pcx, int pcz, double coneX, double coneZ, double minDot) {
+        for (int r = 0; r <= LOCAL_SEARCH_RADIUS_CHUNKS; r++) {
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz : new int[]{-r, r}) {
+                    if (coneOk(pcx, pcz, pcx + dx, pcz + dz, coneX, coneZ, minDot) && isUnsearched(map, visited, pcx + dx, pcz + dz)) {
+                        return spiralIndex(pcx + dx, pcz + dz);
+                    }
+                }
+            }
+            for (int dz = -(r - 1); dz <= (r - 1); dz++) {
+                for (int dx : new int[]{-r, r}) {
+                    if (coneOk(pcx, pcz, pcx + dx, pcz + dz, coneX, coneZ, minDot) && isUnsearched(map, visited, pcx + dx, pcz + dz)) {
+                        return spiralIndex(pcx + dx, pcz + dz);
+                    }
+                }
+            }
+        }
+        return -1L;
+    }
+
+    private static boolean coneOk(int pcx, int pcz, int cx, int cz, double coneX, double coneZ, double minDot) {
+        if (minDot <= -1.0) {
+            return true;
+        }
+        double dx = cx - pcx;
+        double dz = cz - pcz;
+        double len = Math.hypot(dx, dz);
+        if (len < 1.0E-9) {
+            return true;
+        }
+        return (dx / len * coneX + dz / len * coneZ) >= minDot;
     }
 
     private void stopWorker() {
@@ -458,7 +517,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         long targetIndex = current.localTargetIndex >= 0L ? current.localTargetIndex : current.nextMissingIndex;
         flyTargetIndex = targetIndex;
         dwellOnArrival = !dense;
-        phase = dense ? "dense frontier -> follow nearest unsearched (no dwell)" : "sparse frontier -> nearest hole center (dwell)";
+        setSweepHeading(pos.x, pos.z, targetIndex);
+        phase = dense ? "dense frontier -> sweep forward (no dwell)" : "sparse frontier -> stride capture (dwell)";
 
         long targetKey = chunkAt(targetIndex);
         int targetChunkX = XaeroSurfaceMap.unpackX(targetKey);
@@ -523,6 +583,23 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         player.setXRot((float) -Math.toDegrees(Math.atan2(vy, speedPerTick)));
     }
 
+    /**
+     * Records the sweep direction the bot is currently following. The scanner
+     * uses it to keep advancing the same row at a fixed stride and to prefer
+     * forward candidates, which avoids doubling back over covered ground.
+     */
+    private void setSweepHeading(double fromX, double fromZ, long targetIndex) {
+        long key = chunkAt(targetIndex);
+        double dx = XaeroSurfaceMap.unpackX(key) * 16.0 + 8.0 - fromX;
+        double dz = XaeroSurfaceMap.unpackZ(key) * 16.0 + 8.0 - fromZ;
+        double len = Math.hypot(dx, dz);
+        if (len > 1.0E-6) {
+            sweepHeadingX = dx / len;
+            sweepHeadingZ = dz / len;
+            haveSweepHeading = true;
+        }
+    }
+
     private void abort(String message) {
         stop(true);
         logDirect(message);
@@ -567,13 +644,17 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             target = String.format(Locale.ROOT, "chunk center=(%.0f, %.0f) block", XaeroSurfaceMap.unpackX(key) * 16.0 + 8.0, XaeroSurfaceMap.unpackZ(key) * 16.0 + 8.0);
         }
         String mode = dwellTargetIndex >= 0L ? "dwell" : flyTargetIndex >= 0L ? (dwellOnArrival ? "sparse-fly" : "dense-fly") : denseMode ? "dense" : "sparse";
-        return String.format(Locale.ROOT, "Auto spiral: phase=%s, frontier=%d/%d, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, localSearchRadius=%d chunks, mode=%s, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
-                phase, scanCursor, totalScanChunks, scanState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, LOCAL_SEARCH_RADIUS_CHUNKS, mode, outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
+        return String.format(Locale.ROOT, "Auto spiral: phase=%s, frontier=%d/%d, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, localSearchRadius=%d chunks, stride=%d chunks, mode=%s, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
+                phase, scanCursor, totalScanChunks, scanState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, LOCAL_SEARCH_RADIUS_CHUNKS, SWEEP_STRIDE_CHUNKS, mode, outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
                 altitude, speedBlocksPerSecond, clockwise ? "cw" : "ccw", mapDirectory);
     }
 
     private static double clamp(double value, double min, double max) {
         return Math.max(min, Math.min(max, value));
+    }
+
+    private static int chebyshev(int ax, int az, int bx, int bz) {
+        return Math.max(Math.abs(ax - bx), Math.abs(az - bz));
     }
 
     @Override
