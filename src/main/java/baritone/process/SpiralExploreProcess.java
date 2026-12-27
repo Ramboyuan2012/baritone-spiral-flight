@@ -35,18 +35,16 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Creative-flight exploration driven by the saved chunks in Xaero's World Map.
  * <p>
- * The background worker reads Xaero's surface region files. The square
- * [-R, R]^2 is covered by a <b>boustrophedon (lawnmower) sweep</b>: adjacent
- * horizontal rows are {@link #ROW_SPACING_CHUNKS} (8) chunks apart, so the
- * 9x9 chunk footprint Xaero records every second tiles the band with a
- * one-chunk overlap. Each row is flown left-to-right, then right-to-left,
- * and so on upward. Rows and stretches of a row that Xaero already has data
- * for are skipped instead of being flown again.
+ * The square [-R, R]^2 is split into small {@link #TILE_WIDTH_CHUNKS}-chunk
+ * tiles. The tiles are visited in a snake (boustrophedon) order over the tile
+ * grid, and inside each tile the unsearched stretches are swept in horizontal
+ * rows {@link #ROW_SPACING_CHUNKS} (8) chunks apart. Because the tiles are
+ * small, the flight turns around every tile instead of running in a straight
+ * line across the whole square.
  * <p>
- * The row plan is built on the background thread from Xaero's files plus the
+ * The tile plan is built on the background thread from Xaero's files plus the
  * in-memory capture prediction, and handed to the client thread as an
- * immutable {@link RowPlan}. Only one row is planned at a time; the next one
- * is planned when the current one has been swept.
+ * immutable {@link TilePlan}.
  */
 public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
@@ -56,6 +54,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     public static final int CAPTURE_INTERVAL_TICKS = 20;
     /** Distance between neighbouring sweep rows in chunks: 9x9 footprint minus 1 chunk of overlap. */
     public static final int ROW_SPACING_CHUNKS = 2 * CAPTURE_RADIUS_CHUNKS;
+    /** Side of one work tile in chunks. Small enough to turn back often. */
+    public static final int TILE_WIDTH_CHUNKS = 16;
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
     private static final long SCAN_REFRESH_MS = 180L;
@@ -68,9 +68,9 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private volatile int playerChunkX;
     private volatile int playerChunkZ;
     private volatile Set<Long> visitedChunks = ConcurrentHashMap.newKeySet();
-    /** Row index the client wants planned. The scanner rebuilds its plan when this changes. */
-    private volatile int requestedSweepRow = -1;
-    private volatile RowPlan rowPlan;
+    /** Tile ordinal the client wants planned. The scanner rebuilds its plan when this changes. */
+    private volatile long requestedTile = -1L;
+    private volatile TilePlan tilePlan;
     private volatile String scanError;
     private volatile String phase = "idle";
 
@@ -83,8 +83,10 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private Path gameDirectory;
 
     // Accessed only on the client thread.
-    private int sweepRowCount;
-    private int sweepRow;
+    private long tileCount;
+    private int tilesPerSide;
+    private long sweepTile;
+    private int sweepTileRow;
     private int sweepDir;
     private int[] intervalLo = new int[0];
     private int[] intervalHi = new int[0];
@@ -144,8 +146,11 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.clockwise = clockwise;
         this.gameDirectory = gameDirectory;
         this.visitedChunks = ConcurrentHashMap.newKeySet();
-        this.sweepRowCount = (this.outerRadiusChunks + 3) / 4;
-        this.sweepRow = 0;
+        long side = (long) outerRadiusChunks * 2L + 1L;
+        this.tilesPerSide = (int) ((side + TILE_WIDTH_CHUNKS - 1L) / TILE_WIDTH_CHUNKS);
+        this.tileCount = (long) tilesPerSide * (long) tilesPerSide;
+        this.sweepTile = 0L;
+        this.sweepTileRow = 0;
         this.sweepDir = 1;
         this.intervalLo = new int[0];
         this.intervalHi = new int[0];
@@ -155,8 +160,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.hasFlyTarget = false;
         this.flyTargetPartialLeg = false;
         this.ticksUntilNextCapture = 0;
-        this.requestedSweepRow = -1;
-        this.rowPlan = null;
+        this.requestedTile = -1L;
+        this.tilePlan = null;
         this.scanError = null;
         this.phase = "waiting for Xaero scan";
         this.mapDirectory = "(not located yet)";
@@ -167,29 +172,42 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         scannerThread.start();
     }
 
-    private int xMin() {
-        return outerRadiusChunks <= CAPTURE_RADIUS_CHUNKS ? 0 : -outerRadiusChunks + CAPTURE_RADIUS_CHUNKS;
+    // ---- tile geometry (tile indices are derived from the snake-ordered ordinal) ----
+
+    private int tileTz(long ordinal) {
+        return (int) (ordinal / tilesPerSide);
     }
 
-    private int xMax() {
-        return outerRadiusChunks <= CAPTURE_RADIUS_CHUNKS ? 0 : outerRadiusChunks - CAPTURE_RADIUS_CHUNKS;
+    private int tileTx(long ordinal) {
+        long tz = ordinal / tilesPerSide;
+        int pos = (int) (ordinal % tilesPerSide);
+        return (tz & 1L) == 0L ? pos : tilesPerSide - 1 - pos;
     }
 
-    private int rowCenterZ(int rowIndex) {
-        long z = -(long) outerRadiusChunks + CAPTURE_RADIUS_CHUNKS + (long) ROW_SPACING_CHUNKS * rowIndex;
-        if (z > Integer.MAX_VALUE) {
-            return Integer.MAX_VALUE;
-        }
-        if (z < Integer.MIN_VALUE) {
-            return Integer.MIN_VALUE;
-        }
-        return (int) z;
+    private int tileXStart(int tx) {
+        long x = -(long) outerRadiusChunks + (long) tx * TILE_WIDTH_CHUNKS;
+        return (int) Math.max((long) -outerRadiusChunks, x);
+    }
+
+    private int tileXEnd(int tx) {
+        long x = -(long) outerRadiusChunks + (long) tx * TILE_WIDTH_CHUNKS + TILE_WIDTH_CHUNKS - 1L;
+        return (int) Math.min((long) outerRadiusChunks, x);
+    }
+
+    private int tileZStart(int tz) {
+        long z = -(long) outerRadiusChunks + (long) tz * TILE_WIDTH_CHUNKS;
+        return (int) Math.max((long) -outerRadiusChunks, z);
+    }
+
+    private int tileZEnd(int tz) {
+        long z = -(long) outerRadiusChunks + (long) tz * TILE_WIDTH_CHUNKS + TILE_WIDTH_CHUNKS - 1L;
+        return (int) Math.min((long) outerRadiusChunks, z);
     }
 
     private void scanLoop(int workerGeneration) {
         XaeroSurfaceMap map = null;
         int consecutiveErrors = 0;
-        int lastPlannedRow = -1;
+        long lastPlannedTile = -1L;
         while (active && generation == workerGeneration && !Thread.currentThread().isInterrupted()) {
             try {
                 if (map == null) {
@@ -197,12 +215,12 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                     mapDirectory = map.directory().toString();
                 }
                 map.beginScan();
-                int requested = requestedSweepRow;
-                if (requested >= 0 && requested < sweepRowCount && requested != lastPlannedRow) {
-                    RowPlan plan = buildRowPlan(map, visitedChunks, workerGeneration, requested);
+                long requested = requestedTile;
+                if (requested >= 0L && requested < tileCount && requested != lastPlannedTile) {
+                    TilePlan plan = buildTilePlan(map, visitedChunks, workerGeneration, requested);
                     if (active && generation == workerGeneration) {
-                        rowPlan = plan;
-                        lastPlannedRow = requested;
+                        tilePlan = plan;
+                        lastPlannedTile = requested;
                     }
                 }
                 scanError = null;
@@ -230,58 +248,69 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     }
 
     /**
-     * Scans the band of the requested row and returns the x-intervals that
-     * still contain at least one unsearched chunk. Intervals with a small gap
-     * (which one footprint pass already bridges) are merged.
+     * Builds the per-row missing-interval plan for one tile.
      */
-    private RowPlan buildRowPlan(XaeroSurfaceMap map, Set<Long> visited, int workerGeneration, int rowIndex) {
-        int zCenter = rowCenterZ(rowIndex);
-        int r = outerRadiusChunks;
-        int zLo = Math.max(-r, zCenter - CAPTURE_RADIUS_CHUNKS);
-        int zHi = Math.min(r, zCenter + CAPTURE_RADIUS_CHUNKS);
-        List<int[]> intervals = new ArrayList<>();
-        boolean inRun = false;
-        int runStart = 0;
-        for (int x = -r; x <= r; x++) {
-            boolean missing = false;
-            for (int z = zLo; z <= zHi; z++) {
-                if (isUnsearched(map, visited, x, z)) {
-                    missing = true;
-                    break;
+    private TilePlan buildTilePlan(XaeroSurfaceMap map, Set<Long> visited, int workerGeneration, long ordinal) {
+        int tx = tileTx(ordinal);
+        int tz = tileTz(ordinal);
+        int xs = tileXStart(tx);
+        int xe = tileXEnd(tx);
+        int zs = tileZStart(tz);
+        int ze = tileZEnd(tz);
+        int rows = (ze - zs + 1 + 7) / 8;
+        int[] zCenters = new int[rows];
+        int[][] lo = new int[rows][];
+        int[][] hi = new int[rows][];
+        for (int k = 0; k < rows; k++) {
+            int zCenter = zs + 4 + 8 * k;
+            zCenters[k] = zCenter;
+            int zLo = Math.max(-outerRadiusChunks, zCenter - CAPTURE_RADIUS_CHUNKS);
+            int zHi = Math.min(outerRadiusChunks, zCenter + CAPTURE_RADIUS_CHUNKS);
+            List<int[]> intervals = new ArrayList<>();
+            boolean inRun = false;
+            int runStart = 0;
+            for (int x = xs; x <= xe; x++) {
+                boolean missing = false;
+                for (int z = zLo; z <= zHi; z++) {
+                    if (isUnsearched(map, visited, x, z)) {
+                        missing = true;
+                        break;
+                    }
+                }
+                if (missing) {
+                    if (!inRun) {
+                        inRun = true;
+                        runStart = x;
+                    }
+                } else if (inRun) {
+                    intervals.add(new int[]{runStart, x - 1});
+                    inRun = false;
                 }
             }
-            if (missing) {
-                if (!inRun) {
-                    inRun = true;
-                    runStart = x;
-                }
-            } else if (inRun) {
-                intervals.add(new int[]{runStart, x - 1});
-                inRun = false;
+            if (inRun) {
+                intervals.add(new int[]{runStart, xe});
             }
-        }
-        if (inRun) {
-            intervals.add(new int[]{runStart, r});
-        }
-
-        List<int[]> merged = new ArrayList<>();
-        for (int[] iv : intervals) {
-            if (!merged.isEmpty()) {
-                int[] last = merged.get(merged.size() - 1);
-                if (iv[0] - last[1] <= 2 * CAPTURE_RADIUS_CHUNKS) {
-                    last[1] = Math.max(last[1], iv[1]);
-                    continue;
+            List<int[]> merged = new ArrayList<>();
+            for (int[] iv : intervals) {
+                if (!merged.isEmpty()) {
+                    int[] last = merged.get(merged.size() - 1);
+                    if (iv[0] - last[1] <= 2 * CAPTURE_RADIUS_CHUNKS) {
+                        last[1] = Math.max(last[1], iv[1]);
+                        continue;
+                    }
                 }
+                merged.add(new int[]{iv[0], iv[1]});
             }
-            merged.add(new int[]{iv[0], iv[1]});
+            int[] thisLo = new int[merged.size()];
+            int[] thisHi = new int[merged.size()];
+            for (int i = 0; i < merged.size(); i++) {
+                thisLo[i] = merged.get(i)[0];
+                thisHi[i] = merged.get(i)[1];
+            }
+            lo[k] = thisLo;
+            hi[k] = thisHi;
         }
-        int[] lo = new int[merged.size()];
-        int[] hi = new int[merged.size()];
-        for (int i = 0; i < merged.size(); i++) {
-            lo[i] = merged.get(i)[0];
-            hi[i] = merged.get(i)[1];
-        }
-        return new RowPlan(workerGeneration, rowIndex, zCenter, lo, hi);
+        return new TilePlan(workerGeneration, ordinal, zCenters, lo, hi);
     }
 
     private boolean isUnsearched(XaeroSurfaceMap map, Set<Long> visited, int chunkX, int chunkZ) {
@@ -383,42 +412,53 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
     private PathingCommand advanceSweep(LocalPlayer player, Vec3 pos, int pcx, double speedPerTick) {
         while (true) {
-            if (sweepRow >= sweepRowCount) {
+            if (sweepTile >= tileCount) {
                 complete();
                 return null;
             }
-            RowPlan plan = rowPlan;
-            if (plan == null || plan.generation != generation || plan.rowIndex != sweepRow) {
-                requestedSweepRow = sweepRow;
-                phase = String.format(Locale.ROOT, "scanning row %d/%d (z=%d chunks)", sweepRow + 1, sweepRowCount, rowCenterZ(sweepRow));
+            TilePlan plan = tilePlan;
+            if (plan == null || plan.generation != generation || plan.tileOrdinal != sweepTile) {
+                requestedTile = sweepTile;
+                phase = String.format(Locale.ROOT, "scanning tile %d/%d", sweepTile + 1, tileCount);
                 return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
             }
             if (!rowLoaded) {
-                rowLoaded = true;
-                intervalLo = plan.lo;
-                intervalHi = plan.hi;
-                intervalCount = plan.lo.length;
-                if (intervalCount == 0) {
-                    // This whole row band is already covered; move to the next row.
-                    sweepRow++;
+                if (sweepTileRow >= plan.lo.length) {
+                    // Tile finished, move to the next tile (snake order).
+                    sweepTile++;
+                    sweepTileRow = 0;
                     rowLoaded = false;
-                    requestedSweepRow = sweepRow;
+                    requestedTile = sweepTile;
                     continue;
                 }
-                int sFirst = Math.max(xMin(), intervalLo[0] - CAPTURE_RADIUS_CHUNKS);
-                int eLast = Math.min(xMax(), intervalHi[intervalCount - 1] + CAPTURE_RADIUS_CHUNKS);
+                intervalLo = plan.lo[sweepTileRow];
+                intervalHi = plan.hi[sweepTileRow];
+                intervalCount = intervalLo.length;
+                if (intervalCount == 0) {
+                    // This row band is fully covered; try the next row.
+                    sweepTileRow++;
+                    rowLoaded = false;
+                    continue;
+                }
+                rowLoaded = true;
+                int xs = tileXStart(tileTx(sweepTile));
+                int xe = tileXEnd(tileTx(sweepTile));
+                int sFirst = Math.max(xs, intervalLo[0] - CAPTURE_RADIUS_CHUNKS);
+                int eLast = Math.min(xe, intervalHi[intervalCount - 1] + CAPTURE_RADIUS_CHUNKS);
                 sweepDir = Math.abs((long) pcx - sFirst) <= Math.abs((long) pcx - eLast) ? 1 : -1;
                 intervalCursor = sweepDir > 0 ? 0 : intervalCount - 1;
             }
             if (intervalCursor < 0 || intervalCursor >= intervalCount) {
-                sweepRow++;
+                sweepTileRow++;
                 rowLoaded = false;
-                requestedSweepRow = sweepRow;
                 continue;
             }
             int index = intervalCursor;
-            int s = Math.max(xMin(), intervalLo[index] - CAPTURE_RADIUS_CHUNKS);
-            int e = Math.min(xMax(), intervalHi[index] + CAPTURE_RADIUS_CHUNKS);
+            int zCenter = plan.zCenters[sweepTileRow];
+            int xs = tileXStart(tileTx(sweepTile));
+            int xe = tileXEnd(tileTx(sweepTile));
+            int s = Math.max(xs, intervalLo[index] - CAPTURE_RADIUS_CHUNKS);
+            int e = Math.min(xe, intervalHi[index] + CAPTURE_RADIUS_CHUNKS);
             int targetX;
             boolean partial;
             if (pcx <= s) {
@@ -432,11 +472,11 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
                 targetX = (pcx - s <= e - pcx) ? s : e;
             }
             flyTargetChunkX = targetX;
-            flyTargetChunkZ = plan.zCenter;
+            flyTargetChunkZ = zCenter;
             hasFlyTarget = true;
             flyTargetPartialLeg = partial;
-            phase = String.format(Locale.ROOT, "sweeping row %d/%d %s, interval %d/%d, target chunk (%d,%d)", sweepRow + 1, sweepRowCount, sweepDir > 0 ? "+x" : "-x", index + 1, intervalCount, targetX, plan.zCenter);
-            boolean arrived = flyToward(player, pos, targetX * 16.0 + 8.0, plan.zCenter * 16.0 + 8.0, speedPerTick);
+            phase = String.format(Locale.ROOT, "sweeping tile %d/%d row %d/%d %s, interval %d/%d, target chunk (%d,%d)", sweepTile + 1, tileCount, sweepTileRow + 1, plan.lo.length, sweepDir > 0 ? "+x" : "-x", index + 1, intervalCount, targetX, zCenter);
+            boolean arrived = flyToward(player, pos, targetX * 16.0 + 8.0, zCenter * 16.0 + 8.0, speedPerTick);
             if (arrived) {
                 hasFlyTarget = false;
                 onTargetArrived();
@@ -501,7 +541,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
 
     private void complete() {
         stop(true);
-        logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: swept square radius %d chunks in %d rows, no unsearched surface chunks remain.", outerRadiusChunks, sweepRowCount));
+        logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: swept square radius %d chunks in %d tiles, no unsearched surface chunks remain.", outerRadiusChunks, tileCount));
     }
 
     private void stop(boolean zeroVelocity) {
@@ -521,21 +561,26 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         if (!active) {
             return "Auto spiral exploration is not running";
         }
-        RowPlan plan = rowPlan;
+        TilePlan plan = tilePlan;
         String planState;
         if (scanError != null) {
             planState = "ERROR " + scanError;
-        } else if (plan == null || plan.generation != generation || plan.rowIndex != sweepRow) {
-            planState = "waiting for row scan";
+        } else if (plan == null || plan.generation != generation || plan.tileOrdinal != sweepTile) {
+            planState = "waiting for tile scan";
         } else {
-            planState = String.format(Locale.ROOT, "row=%d/%d z=%d intervals=%d cursor=%d dir=%s", sweepRow + 1, sweepRowCount, plan.zCenter, plan.lo.length, intervalCursor, sweepDir > 0 ? "+x" : "-x");
+            int tx = tileTx(sweepTile);
+            int tz = tileTz(sweepTile);
+            int rowIndex = Math.min(sweepTileRow, plan.lo.length - 1);
+            int zc = plan.lo.length == 0 ? 0 : plan.zCenters[Math.max(0, rowIndex)];
+            int nIntervals = plan.lo.length == 0 ? 0 : plan.lo[Math.max(0, rowIndex)].length;
+            planState = String.format(Locale.ROOT, "tile=%d/%d (tx=%d,tz=%d) row=%d/%d z=%d intervals=%d cursor=%d dir=%s", sweepTile + 1, tileCount, tx, tz, sweepTileRow + 1, plan.lo.length, zc, nIntervals, intervalCursor, sweepDir > 0 ? "+x" : "-x");
         }
         String target = "(none)";
         if (hasFlyTarget) {
             target = String.format(Locale.ROOT, "chunk center=(%.0f, %.0f) block", flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0);
         }
-        return String.format(Locale.ROOT, "Auto spiral: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, rowSpacing=%d chunks, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
-                phase, planState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, ROW_SPACING_CHUNKS, outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
+        return String.format(Locale.ROOT, "Auto spiral: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, tileWidth=%d chunks, rowSpacing=%d chunks, radius=%d chunks, spacing=%d chunks, outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, XaeroFolder=%s",
+                phase, planState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, TILE_WIDTH_CHUNKS, ROW_SPACING_CHUNKS, outerRadiusChunks, spacingChunks, outerRadiusChunks, ringCount,
                 altitude, speedBlocksPerSecond, clockwise ? "cw" : "ccw", mapDirectory);
     }
 
@@ -564,17 +609,17 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         return "Xaero Auto-Explore Spiral";
     }
 
-    private static final class RowPlan {
+    private static final class TilePlan {
         final int generation;
-        final int rowIndex;
-        final int zCenter;
-        final int[] lo;
-        final int[] hi;
+        final long tileOrdinal;
+        final int[] zCenters;
+        final int[][] lo;
+        final int[][] hi;
 
-        RowPlan(int generation, int rowIndex, int zCenter, int[] lo, int[] hi) {
+        TilePlan(int generation, long tileOrdinal, int[] zCenters, int[][] lo, int[][] hi) {
             this.generation = generation;
-            this.rowIndex = rowIndex;
-            this.zCenter = zCenter;
+            this.tileOrdinal = tileOrdinal;
+            this.zCenters = zCenters;
             this.lo = lo;
             this.hi = hi;
         }
