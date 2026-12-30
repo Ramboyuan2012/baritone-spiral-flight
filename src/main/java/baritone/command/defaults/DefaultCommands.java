@@ -70,7 +70,8 @@ public final class DefaultCommands {
                 new SelCommand(baritone),
                 new ElytraCommand(baritone),
                 new SpiralCommand(baritone),
-                new SpiralExploreCommand(baritone)
+                new SpiralExploreCommand(baritone),
+                new SpiralFillCommand(baritone)
         ));
         ExecutionControlCommands prc = new ExecutionControlCommands(baritone);
         commands.add(prc.pauseCommand);

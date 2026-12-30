@@ -147,7 +147,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.scanError = null;
         this.phase = "waiting for Xaero scan";
         this.mapDirectory = "(not located yet)";
-        SpiralExploreResume.onTaskStarted(this, this.outerRadiusChunks, spacingChunks, altitude, speedBlocksPerSecond, clockwise, gameDirectory);
+        SpiralExploreResume.onTaskStarted(this, () -> start(this.outerRadiusChunks, this.spacingChunks, this.altitude, this.speedBlocksPerSecond, this.clockwise, this.gameDirectory));
         this.active = true;
         final int workerGeneration = this.generation;
         scannerThread = new Thread(() -> scanLoop(workerGeneration), "Baritone-Spiral-Xaero-Scanner");

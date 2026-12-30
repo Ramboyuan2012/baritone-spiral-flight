@@ -31,6 +31,8 @@
 #autospiral 48 3 100 4 cw
 ```
 
+需要补已探索区域内部的空洞时，用下面的 `#mapfill`。
+
 ### 它怎么判断“未搜索”
 
 - 后台线程只读解析当前世界、当前维度的 Xaero World Map 地表存档。
@@ -72,15 +74,15 @@ xaero/world-map/<当前世界 store>/<当前维度目录>/<多世界目录>/区�
 
 ### 断线后续扫（v1.20.0-spiral.12）
 
-这一版让 `#autospiral` 任务在断线后可以自动接着做，配套一个独立的断线重连模组：
+这一版让 `#autospiral` / `#mapfill` 任务在断线后可以自动接着做，配套一个独立的断线重连模组：
 
 **配套仓库：** <https://github.com/Ramboyuan2012/baritone-spiral-reconnect>
 
-- `#autospiral` 开始后，模组在内存里记住这次任务的参数（外半径、间距、高度、速度、方向）。
+- `#autospiral` / `#mapfill` 开始后，模组在内存里记住这次任务的参数（外半径、间距、高度、速度等）。
 - 断线导致世界卸载时，任务不会被当成“用户停止”，而是标记为 **suspended（被中断、可恢复）**。
-- 断线重连模组重新进入世界后，会调用公开 API `baritone.process.SpiralExploreResume.hasSuspendedTask()` / `resumeSuspendedTask()`，用原参数重新启动任务。扫描模组重新读 Xaero 数据后重建当前边界，所以是从上次已经探索到的边界继续描。
+- 断线重连模组重新进入世界后，会调用公开 API `baritone.process.SpiralExploreResume.hasSuspendedTask()` / `resumeSuspendedTask()`，用原参数重新启动任务。`#autospiral` 会重新读 Xaero 数据后重建当前边界继续描；`#mapfill` 会从头重新扫描螺旋，已填充的区块会被跳过，从而接着找下一个未填充区块。
 - 主动 `#stop`、`#autospiral stop`、任务完成、出错或死亡都会清空 suspended 状态，不会被错误恢复。
-- 重连模组本身只针对这个扫描模组：没有正在运行的 `#autospiral` 任务时不会自动重连。
+- 重连模组本身只针对这个扫描模组：没有正在运行的 `#autospiral` / `#mapfill` 任务时不会自动重连。
 
 公开给重连模组用的 API：
 
@@ -91,6 +93,27 @@ baritone.process.SpiralExploreResume.clear()
 ```
 
 断线重连模组 JAR：`baritone-spiral-reconnect-1.0.0.jar`，和本扫描模组一起放进 `mods`。
+
+### 补充地图（补洞）：`#mapfill`（v1.20.0-spiral.13）
+
+描边包围只往已探索区域的外边界扩张，内部的零星空洞它不会专门去补。`#mapfill` 是一个简单的补洞模式：
+
+```text
+#mapfill <外半径(区块)> [Y高度] [速度格/秒]
+#mapfill status
+#mapfill stop
+```
+
+别名：`fillmap`、`autofill`、`spiralfill`。默认高度为当前 Y、速度 4 方块/秒。
+
+- 按单位步长方格螺旋（从区块 (0,0) 开始，一圈圈向外，覆盖 `[-R, R]^2` 内全部区块）依次检查；
+- 找到第一个 Xaero 没有地表数据的区块 → 直接飞向它的中心 `cx*16+8, cz*16+8`；
+- 到达后在中心**停靠约 1 秒**（20 tick），让 Xaero 完成一次居中的 9×9 采样；把这一圈 9×9 记入覆盖层；
+- 然后把螺旋游标推进到该索引之后，继续找下一个未填充区块；扫到末尾都没有缺口就结束。
+- 它不优化路径、不要求效率；半径很大时从螺旋开头逐索引扫描可能较慢。
+- 与 `#autospiral` 互斥：执行其中一个会取消另一个。同样支持断线重连后的自动续扫。
+
+典型用法：先用 `#autospiral <R> ...` 描边包围，结束后再用 `#mapfill <R>` 补内部空洞。
 
 ### 自动探索注意事项
 

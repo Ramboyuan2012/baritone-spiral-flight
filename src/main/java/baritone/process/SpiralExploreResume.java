@@ -17,18 +17,16 @@
 
 package baritone.process;
 
-import java.nio.file.Path;
-
 /**
- * Small public bridge used by the companion "spiral reconnect" mod (and any
- * other integration) to resume the last {@code #autospiral} task after a
- * disconnect.
+ * Public bridge used by the companion "spiral reconnect" mod (and any other
+ * integration) to resume the last exploration task after a disconnect.
  * <p>
- * When a running task is lost because the world is unloaded (disconnect), its
- * parameters are kept here as "suspended". After the client is back in a
- * world, {@link #resumeSuspendedTask()} starts the same exploration again.
- * The new run re-reads Xaero's saved map data, so it continues from the
- * boundary of what was already explored instead of starting over.
+ * Both the outline task ({@link SpiralExploreProcess}) and the map-fill task
+ * ({@link SpiralFillProcess}) register a restart action here when they start.
+ * When a running task loses control because the world is unloaded (disconnect),
+ * it is marked as "suspended". After the client is back in a world,
+ * {@link #resumeSuspendedTask()} invokes that restart action with the original
+ * task parameters.
  * <p>
  * A task that was explicitly stopped or completed is never resumed.
  */
@@ -37,34 +35,14 @@ public final class SpiralExploreResume {
     private SpiralExploreResume() {
     }
 
-    private static final class Task {
-        final SpiralExploreProcess process;
-        final int outerRadiusChunks;
-        final int spacingChunks;
-        final double altitude;
-        final double speedBlocksPerSecond;
-        final boolean clockwise;
-        final Path gameDirectory;
-
-        Task(SpiralExploreProcess process, int outerRadiusChunks, int spacingChunks, double altitude,
-             double speedBlocksPerSecond, boolean clockwise, Path gameDirectory) {
-            this.process = process;
-            this.outerRadiusChunks = outerRadiusChunks;
-            this.spacingChunks = spacingChunks;
-            this.altitude = altitude;
-            this.speedBlocksPerSecond = speedBlocksPerSecond;
-            this.clockwise = clockwise;
-            this.gameDirectory = gameDirectory;
-        }
-    }
-
-    private static volatile Task lastTask;
+    private static volatile Object lastOwner;
+    private static volatile Runnable lastStarter;
     private static volatile boolean suspended;
 
-    /** Called by the scanner when a new task starts; a fresh task clears any old suspended state. */
-    static void onTaskStarted(SpiralExploreProcess process, int outerRadiusChunks, int spacingChunks, double altitude,
-                              double speedBlocksPerSecond, boolean clockwise, Path gameDirectory) {
-        lastTask = new Task(process, outerRadiusChunks, spacingChunks, altitude, speedBlocksPerSecond, clockwise, gameDirectory);
+    /** Called by a scanner process when a new task starts; a fresh task clears any old suspended state. */
+    static void onTaskStarted(Object owner, Runnable starter) {
+        lastOwner = owner;
+        lastStarter = starter;
         suspended = false;
     }
 
@@ -72,9 +50,8 @@ public final class SpiralExploreResume {
      * Called when a running task loses control because the world is gone
      * (disconnect). The task stays resumable until it is resumed or cleared.
      */
-    static void onTaskInterrupted(SpiralExploreProcess process) {
-        Task task = lastTask;
-        if (task != null && task.process == process) {
+    static void onTaskInterrupted(Object owner) {
+        if (lastOwner == owner && lastStarter != null) {
             suspended = true;
         }
     }
@@ -82,12 +59,13 @@ public final class SpiralExploreResume {
     /** Forget the last task (explicit stop, completion, fatal error). */
     public static void clear() {
         suspended = false;
-        lastTask = null;
+        lastStarter = null;
+        lastOwner = null;
     }
 
-    /** @return true if a previous autospiral task was interrupted by a disconnect and can be resumed. */
+    /** @return true if a previous exploration task was interrupted by a disconnect and can be resumed. */
     public static boolean hasSuspendedTask() {
-        return suspended && lastTask != null;
+        return suspended && lastStarter != null;
     }
 
     /**
@@ -95,12 +73,12 @@ public final class SpiralExploreResume {
      * nothing and returns false when there is nothing to resume.
      */
     public static boolean resumeSuspendedTask() {
-        Task task = lastTask;
-        if (!suspended || task == null || task.process == null) {
+        Runnable starter = lastStarter;
+        if (!suspended || starter == null) {
             return false;
         }
         suspended = false;
-        task.process.start(task.outerRadiusChunks, task.spacingChunks, task.altitude, task.speedBlocksPerSecond, task.clockwise, task.gameDirectory);
+        starter.run();
         return true;
     }
 }
