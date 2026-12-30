@@ -92,7 +92,7 @@ baritone.process.SpiralExploreResume.resumeSuspendedTask() // boolean
 baritone.process.SpiralExploreResume.clear()
 ```
 
-断线重连模组 JAR：`baritone-spiral-reconnect-1.0.0.jar`，和本扫描模组一起放进 `mods`。
+断线重连模组 JAR：`baritone-spiral-reconnect-1.0.1.jar`，和本扫描模组一起放进 `mods`。
 
 ### 补充地图（补洞）：`#mapfill`（v1.20.0-spiral.13）
 
@@ -114,6 +114,12 @@ baritone.process.SpiralExploreResume.clear()
 - 与 `#autospiral` 互斥：执行其中一个会取消另一个。同样支持断线重连后的自动续扫。
 
 典型用法：先用 `#autospiral <R> ...` 描边包围，结束后再用 `#mapfill <R>` 补内部空洞。
+
+### 断线恢复时序修复（v1.20.0-spiral.14）
+
+- 之前重连成功后立刻恢复任务；如果服务器此时还没把创造飞行权限（`mayFly`）同步过来，`onTick` 的检查会立即 abort 并清空 suspended 状态，任务就不会再继续（2026-12-31 凌晨 03:08 的日志就是这个情况）。
+- 现在 `#autospiral` / `#mapfill` 在 `mayFly` 暂时为 false 时最多等 **200 tick（10 秒）**，期间只暂停不动；10 秒后仍为 false 才报错停止。
+- 配套重连模组 v1.0.1 也会等 `mayFly` 变 true 后再等 1 秒才调用 `resumeSuspendedTask()`。只升级扫描模组也能被 200 tick 宽限兜住，但建议两个一起更新。
 
 ### 自动探索注意事项
 

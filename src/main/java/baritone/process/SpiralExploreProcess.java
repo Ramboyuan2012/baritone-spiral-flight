@@ -58,6 +58,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
     private static final long SCAN_REFRESH_MS = 180L;
+    /** Ticks to wait for the server to sync creative-flight permission after a world join/resume. */
+    private static final int MAYFLY_GRACE_TICKS = 200;
 
     private final IBaritone baritone;
 
@@ -89,6 +91,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private int flyTargetChunkX;
     private int flyTargetChunkZ;
     private int ticksUntilNextCapture;
+    private int mayFlyWaitTicks;
     private Thread scannerThread;
 
     public SpiralExploreProcess(IBaritone baritone) {
@@ -144,6 +147,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.waypointIndex = 0;
         this.hasFlyTarget = false;
         this.ticksUntilNextCapture = 0;
+        this.mayFlyWaitTicks = 0;
         this.scanError = null;
         this.phase = "waiting for Xaero scan";
         this.mapDirectory = "(not located yet)";
@@ -411,9 +415,15 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             return null;
         }
         if (!player.getAbilities().mayfly) {
+            if (mayFlyWaitTicks < MAYFLY_GRACE_TICKS) {
+                mayFlyWaitTicks++;
+                phase = "waiting for creative-flight permission (mayFly)";
+                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            }
             abort("Spiral exploration stopped: this player does not have creative-flight permission (mayFly is false)");
             return null;
         }
+        mayFlyWaitTicks = 0;
         if (!player.getAbilities().flying) {
             player.getAbilities().flying = true;
             player.onUpdateAbilities();
