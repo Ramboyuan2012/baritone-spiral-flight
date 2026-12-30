@@ -70,6 +70,28 @@ xaero/world-map/<当前世界 store>/<当前维度目录>/<多世界目录>/区�
 
 **扫描范围已取消 1,500,000 区块的固定上限。** 每圈只按需描一遍边界，内存主要是一圈的航点数组；仍受 Minecraft 32 位区块坐标范围限制。例如 `#autospiral 48` 覆盖 `97×97 = 9409` 个 16×16 区块。
 
+### 断线后续扫（v1.20.0-spiral.12）
+
+这一版让 `#autospiral` 任务在断线后可以自动接着做，配套一个独立的断线重连模组：
+
+**配套仓库：** <https://github.com/Ramboyuan2012/baritone-spiral-reconnect>
+
+- `#autospiral` 开始后，模组在内存里记住这次任务的参数（外半径、间距、高度、速度、方向）。
+- 断线导致世界卸载时，任务不会被当成“用户停止”，而是标记为 **suspended（被中断、可恢复）**。
+- 断线重连模组重新进入世界后，会调用公开 API `baritone.process.SpiralExploreResume.hasSuspendedTask()` / `resumeSuspendedTask()`，用原参数重新启动任务。扫描模组重新读 Xaero 数据后重建当前边界，所以是从上次已经探索到的边界继续描。
+- 主动 `#stop`、`#autospiral stop`、任务完成、出错或死亡都会清空 suspended 状态，不会被错误恢复。
+- 重连模组本身只针对这个扫描模组：没有正在运行的 `#autospiral` 任务时不会自动重连。
+
+公开给重连模组用的 API：
+
+```java
+baritone.process.SpiralExploreResume.hasSuspendedTask()  // boolean
+baritone.process.SpiralExploreResume.resumeSuspendedTask() // boolean
+baritone.process.SpiralExploreResume.clear()
+```
+
+断线重连模组 JAR：`baritone-spiral-reconnect-1.0.0.jar`，和本扫描模组一起放进 `mods`。
+
 ### 自动探索注意事项
 
 - 后台线程是 daemon 线程，停止命令或 `#stop` 会让它结束；不会阻止游戏退出。

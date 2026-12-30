@@ -147,6 +147,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.scanError = null;
         this.phase = "waiting for Xaero scan";
         this.mapDirectory = "(not located yet)";
+        SpiralExploreResume.onTaskStarted(this, this.outerRadiusChunks, spacingChunks, altitude, speedBlocksPerSecond, clockwise, gameDirectory);
         this.active = true;
         final int workerGeneration = this.generation;
         scannerThread = new Thread(() -> scanLoop(workerGeneration), "Baritone-Spiral-Xaero-Scanner");
@@ -405,6 +406,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         }
         LocalPlayer player = baritone.getPlayerContext().player();
         if (player == null || !player.isAlive()) {
+            SpiralExploreResume.clear();
             stop(false);
             return null;
         }
@@ -536,11 +538,13 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     }
 
     private void abort(String message) {
+        SpiralExploreResume.clear();
         stop(true);
         logDirect(message);
     }
 
     private void complete() {
+        SpiralExploreResume.clear();
         stop(true);
         logDirect(String.format(Locale.ROOT, "Auto spiral exploration finished: outlined square radius %d chunks, the explored boundary reached the square border.", outerRadiusChunks));
     }
@@ -592,6 +596,15 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     @Override
     public void onLostControl() {
         boolean wasActive = active;
+        if (wasActive) {
+            if (baritone.getPlayerContext().player() != null && baritone.getPlayerContext().world() != null) {
+                // Stopped while still in the world (user stop, or another process took over).
+                SpiralExploreResume.clear();
+            } else {
+                // The world was unloaded: this is a disconnect. Keep the task resumable.
+                SpiralExploreResume.onTaskInterrupted(this);
+            }
+        }
         stop(wasActive);
     }
 
