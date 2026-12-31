@@ -82,7 +82,7 @@ xaero/world-map/<当前世界 store>/<当前维度目录>/<多世界目录>/区�
 - 断线导致世界卸载时，任务不会被当成“用户停止”，而是标记为 **suspended（被中断、可恢复）**。
 - 断线重连模组重新进入世界后，会调用公开 API `baritone.process.SpiralExploreResume.hasSuspendedTask()` / `resumeSuspendedTask()`，用原参数重新启动任务。`#autospiral` 会重新读 Xaero 数据后重建当前边界继续描；`#mapfill` 会从头重新扫描螺旋，已填充的区块会被跳过，从而接着找下一个未填充区块。
 - 主动 `#stop`、`#autospiral stop`、任务完成、出错或死亡都会清空 suspended 状态，不会被错误恢复。
-- 重连模组本身只针对这个扫描模组：没有正在运行的 `#autospiral` / `#mapfill` 任务时不会自动重连。
+- 重连模组 v1.0.2 起：从世界掉线后即使没有 `#autospiral` / `#mapfill` 任务也会自动重连；只有存在 suspended 任务时才做任务恢复。
 
 公开给重连模组用的 API：
 
@@ -92,7 +92,7 @@ baritone.process.SpiralExploreResume.resumeSuspendedTask() // boolean
 baritone.process.SpiralExploreResume.clear()
 ```
 
-断线重连模组 JAR：`baritone-spiral-reconnect-1.0.1.jar`，和本扫描模组一起放进 `mods`。
+断线重连模组 JAR：`baritone-spiral-reconnect-1.0.2.jar`，和本扫描模组一起放进 `mods`。
 
 ### 补充地图（补洞）：`#mapfill`（v1.20.0-spiral.13）
 
