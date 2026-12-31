@@ -31,10 +31,12 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Map-fill mode: scans the square [-R, R]^2 in unit-step square-spiral index
- * order for the first chunk that Xaero has no surface data for, flies directly
- * to its center, docks there for one second (so Xaero's centered 9x9 capture
- * is taken), then continues the spiral scan.
+ * Map-fill mode: before each trip, searches outward from the player's current
+ * chunk in expanding Chebyshev rings for the nearest chunk that Xaero has no
+ * surface data for (ties are resolved by Euclidean distance to the player's
+ * chunk). It then flies directly to that chunk's center, docks there for one
+ * second (so Xaero's centered 9x9 capture is taken), and repeats the search
+ * from the new position after docking.
  * <p>
  * Unlike {@link SpiralExploreProcess} (which traces and expands the current
  * boundary), this mode is meant to patch holes left inside an already
@@ -58,13 +60,15 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
 
     private volatile boolean active;
     private volatile int generation;
-    private volatile long scanCursor;
-    private volatile long totalScanChunks;
-    private volatile Set<Long> visitedChunks = ConcurrentHashMap.newKeySet();
+    /** Request serial written by the client; the scanner runs a fresh nearest search when it changes. */
+    private volatile long searchRequestId;
     private volatile FillSnapshot snapshot;
     private volatile String mapDirectory = "(not located yet)";
     private volatile String scanError;
     private volatile String phase = "idle";
+    private volatile int playerChunkX;
+    private volatile int playerChunkZ;
+    private volatile Set<Long> visitedChunks = ConcurrentHashMap.newKeySet();
 
     private int outerRadiusChunks;
     private double altitude;
@@ -74,8 +78,14 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
     private Path gameDirectory;
 
     // Accessed only on the client thread.
-    private long flyTargetIndex = -1L;
-    private long dwellTargetIndex = -1L;
+    private long searchRequestSerial;
+    private long searchAwaitId = -1L;
+    private boolean hasFlyTarget;
+    private int flyTargetChunkX;
+    private int flyTargetChunkZ;
+    private boolean dwelling;
+    private int dwellChunkX;
+    private int dwellChunkZ;
     private int dwellTicks;
     private int ticksUntilNextCapture;
     private int mayFlyWaitTicks;
@@ -91,7 +101,7 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
             return "outerRadius must be a positive whole number of chunks";
         }
         if (outerRadiusChunks > MAX_OUTER_RADIUS_CHUNKS) {
-            return "outerRadius exceeds the 32-bit chunk coordinate / 64-bit spiral index range";
+            return "outerRadius exceeds the 32-bit chunk coordinate range";
         }
         if (!Double.isFinite(altitude)) {
             return "altitude must be a finite number";
@@ -116,19 +126,19 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         this.markPoint = markPoint;
         this.gameDirectory = gameDirectory;
         this.visitedChunks = ConcurrentHashMap.newKeySet();
-        this.scanCursor = 0L;
-        long side = (long) outerRadiusChunks * 2L + 1L;
-        this.totalScanChunks = side * side;
-        this.flyTargetIndex = -1L;
-        this.dwellTargetIndex = -1L;
+        this.searchRequestSerial = 0L;
+        this.searchAwaitId = -1L;
+        this.searchRequestId = 0L;
+        this.snapshot = null;
+        this.hasFlyTarget = false;
+        this.dwelling = false;
         this.dwellTicks = 0;
         this.ticksUntilNextCapture = 0;
         this.mayFlyWaitTicks = 0;
         this.markerActive = false;
         this.scanError = null;
-        this.snapshot = null;
         this.mapDirectory = "(not located yet)";
-        this.phase = "waiting for spiral scan";
+        this.phase = "waiting for nearest-gap search";
         this.active = true;
         SpiralExploreResume.onTaskStarted(this, () -> start(this.outerRadiusChunks, this.altitude, this.speedBlocksPerSecond, this.manualMode, this.markPoint, this.gameDirectory));
         final int workerGeneration = this.generation;
@@ -137,69 +147,29 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         scannerThread.start();
     }
 
-    /**
-     * Unit-step square-spiral index -> chunk coordinate.
-     * Index 0 is (0,0); ring r starts at (r, -(r-1)).
-     */
-    private long chunkAt(long index) {
-        if (index == 0L) {
-            return XaeroSurfaceMap.pack(0, 0);
-        }
-        long squareRoot = (long) Math.sqrt((double) index);
-        while ((squareRoot + 1L) * (squareRoot + 1L) <= index) {
-            squareRoot++;
-        }
-        while (squareRoot * squareRoot > index) {
-            squareRoot--;
-        }
-        long r = (squareRoot + 1L) / 2L;
-        long ringStart = (2L * r - 1L) * (2L * r - 1L);
-        long k = index - ringStart;
-        long x;
-        long z;
-        if (k < 2L * r) {
-            x = r;
-            z = -r + 1L + k;
-        } else if (k < 4L * r) {
-            long kk = k - 2L * r;
-            x = r - 1L - kk;
-            z = r;
-        } else if (k < 6L * r) {
-            long kk = k - 4L * r;
-            x = -r;
-            z = r - 1L - kk;
-        } else {
-            long kk = k - 6L * r;
-            x = -r + 1L + kk;
-            z = -r;
-        }
-        return XaeroSurfaceMap.pack((int) x, (int) z);
-    }
-
     private void scanLoop(int workerGeneration) {
         XaeroSurfaceMap map = null;
         int consecutiveErrors = 0;
+        long lastRequest = -1L;
         while (active && generation == workerGeneration && !Thread.currentThread().isInterrupted()) {
             try {
                 if (map == null) {
                     map = new XaeroSurfaceMap(XaeroSurfaceMap.locateCurrent(gameDirectory));
                     mapDirectory = map.directory().toString();
                 }
-                map.beginScan();
-                long cursor = scanCursor;
-                long nextMissing = -1L;
-                for (long i = cursor; i < totalScanChunks; i++) {
-                    long key = chunkAt(i);
-                    if (visitedChunks.contains(key)) {
-                        continue;
-                    }
-                    if (!map.isMapped(XaeroSurfaceMap.unpackX(key), XaeroSurfaceMap.unpackZ(key))) {
-                        nextMissing = i;
-                        break;
+                long requested = searchRequestId;
+                if (requested > 0L && requested != lastRequest) {
+                    map.beginScan();
+                    int pcx = playerChunkX;
+                    int pcz = playerChunkZ;
+                    FillSnapshot result = findNearest(map, workerGeneration, requested, pcx, pcz);
+                    if (active && generation == workerGeneration) {
+                        snapshot = result;
+                        lastRequest = requested;
+                        scanError = null;
+                        consecutiveErrors = 0;
                     }
                 }
-                snapshot = new FillSnapshot(workerGeneration, cursor, nextMissing, null);
-                consecutiveErrors = 0;
                 Thread.sleep(SCAN_REFRESH_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -220,6 +190,102 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
                 }
             }
         }
+    }
+
+    /**
+     * Searches outward from the player's chunk in expanding Chebyshev rings and
+     * returns the nearest unsearched chunk inside [-R, R]^2. Ties within a ring
+     * are resolved by the smallest Euclidean chunk distance, and the search
+     * stops as soon as no further ring could beat the current best.
+     */
+    private FillSnapshot findNearest(XaeroSurfaceMap map, int workerGeneration, long requestId, int pcx, int pcz) throws java.io.IOException {
+        int r = outerRadiusChunks;
+        long maxRing = Math.max(
+                Math.max(Math.abs((long) pcx + r), Math.abs((long) pcx - r)),
+                Math.max(Math.abs((long) pcz + r), Math.abs((long) pcz - r)));
+        double bestSq = Double.POSITIVE_INFINITY;
+        int bestX = 0;
+        int bestZ = 0;
+        boolean found = false;
+        for (long ring = 0L; ring <= maxRing; ring++) {
+            if (ring == 0L) {
+                double sq = candidateDistance(map, pcx, pcz, pcx, pcz);
+                if (sq < bestSq) {
+                    bestSq = sq;
+                    bestX = pcx;
+                    bestZ = pcz;
+                    found = true;
+                }
+            } else {
+                for (long dx = -ring; dx <= ring; dx++) {
+                    double sq = candidateDistance(map, pcx + dx, pcz - ring, pcx, pcz);
+                    if (sq < bestSq) {
+                        bestSq = sq;
+                        bestX = (int) (pcx + dx);
+                        bestZ = (int) (pcz - ring);
+                        found = true;
+                    }
+                    sq = candidateDistance(map, pcx + dx, pcz + ring, pcx, pcz);
+                    if (sq < bestSq) {
+                        bestSq = sq;
+                        bestX = (int) (pcx + dx);
+                        bestZ = (int) (pcz + ring);
+                        found = true;
+                    }
+                }
+                for (long dz = -(ring - 1); dz <= ring - 1; dz++) {
+                    double sq = candidateDistance(map, pcx - ring, pcz + dz, pcx, pcz);
+                    if (sq < bestSq) {
+                        bestSq = sq;
+                        bestX = (int) (pcx - ring);
+                        bestZ = (int) (pcz + dz);
+                        found = true;
+                    }
+                    sq = candidateDistance(map, pcx + ring, pcz + dz, pcx, pcz);
+                    if (sq < bestSq) {
+                        bestSq = sq;
+                        bestX = (int) (pcx + ring);
+                        bestZ = (int) (pcz + dz);
+                        found = true;
+                    }
+                }
+            }
+            if (found) {
+                if (bestSq == 0.0) {
+                    break;
+                }
+                double nextRingSq = (double) (ring + 1) * (double) (ring + 1);
+                if (nextRingSq > bestSq) {
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            return new FillSnapshot(workerGeneration, requestId, false, 0, 0, 0, null);
+        }
+        int distance = (int) Math.ceil(Math.sqrt(bestSq));
+        return new FillSnapshot(workerGeneration, requestId, true, bestX, bestZ, distance, null);
+    }
+
+    /**
+     * @return squared chunk distance from the search center when (cx, cz) is an
+     * unsearched chunk inside the configured square; +infinity otherwise.
+     */
+    private double candidateDistance(XaeroSurfaceMap map, long cx, long cz, int pcx, int pcz) throws java.io.IOException {
+        int r = outerRadiusChunks;
+        if (cx < -r || cx > r || cz < -r || cz > r) {
+            return Double.POSITIVE_INFINITY;
+        }
+        long key = XaeroSurfaceMap.pack((int) cx, (int) cz);
+        if (visitedChunks.contains(key)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        if (map.isMapped((int) cx, (int) cz)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double dx = (double) cx - pcx;
+        double dz = (double) cz - pcz;
+        return dx * dx + dz * dz;
     }
 
     private void stopWorker() {
@@ -271,6 +337,8 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         double speedPerTick = speedBlocksPerSecond / 20.0;
         int pcx = Math.floorDiv((int) Math.floor(pos.x), 16);
         int pcz = Math.floorDiv((int) Math.floor(pos.z), 16);
+        this.playerChunkX = pcx;
+        this.playerChunkZ = pcz;
         visitedChunks.add(XaeroSurfaceMap.pack(pcx, pcz));
         // Xaero records a 9x9 chunk square around the player once per second.
         if (--ticksUntilNextCapture <= 0) {
@@ -284,63 +352,64 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
             return null;
         }
 
-        if (dwellTargetIndex >= 0L) {
+        if (dwelling) {
             return tickDwell(player, pos, speedPerTick);
         }
 
-        if (flyTargetIndex >= 0L) {
-            long key = chunkAt(flyTargetIndex);
-            int targetChunkX = XaeroSurfaceMap.unpackX(key);
-            int targetChunkZ = XaeroSurfaceMap.unpackZ(key);
+        if (hasFlyTarget) {
             if (markPoint && !markerActive) {
-                markerActive = SpiralWaypointMarker.setTarget(targetChunkX * 16 + 8, targetChunkZ * 16 + 8, (int) Math.round(altitude));
+                markerActive = SpiralWaypointMarker.setTarget(flyTargetChunkX * 16 + 8, flyTargetChunkZ * 16 + 8, (int) Math.round(altitude));
             }
-            boolean arrived = reachTarget(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
+            boolean arrived = reachTarget(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, speedPerTick);
             if (arrived) {
-                dwellTargetIndex = flyTargetIndex;
-                flyTargetIndex = -1L;
-                dwellTicks = 0;
-                phase = String.format(Locale.ROOT, "docked at chunk (%d,%d), waiting 1s capture", targetChunkX, targetChunkZ);
+                startDwell(flyTargetChunkX, flyTargetChunkZ);
             }
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
 
+        if (searchAwaitId < 0L) {
+            searchAwaitId = ++searchRequestSerial;
+            searchRequestId = searchAwaitId;
+            phase = "searching nearest unsearched chunk";
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
         FillSnapshot current = snapshot;
-        if (current == null || current.generation != generation) {
-            phase = "waiting for spiral scan";
+        if (current == null || current.generation != generation || current.requestId != searchAwaitId) {
+            searchRequestId = searchAwaitId;
+            phase = "searching nearest unsearched chunk";
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
-        if (current.cursor != scanCursor) {
-            // A stale snapshot from before the cursor moved; wait for the next one.
-            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
-        }
-        if (current.nextMissingIndex < 0L) {
+        if (!current.found) {
             complete();
             return null;
         }
 
-        flyTargetIndex = current.nextMissingIndex;
-        long key = chunkAt(flyTargetIndex);
-        int targetChunkX = XaeroSurfaceMap.unpackX(key);
-        int targetChunkZ = XaeroSurfaceMap.unpackZ(key);
+        flyTargetChunkX = current.chunkX;
+        flyTargetChunkZ = current.chunkZ;
+        hasFlyTarget = true;
         if (markPoint) {
-            markerActive = SpiralWaypointMarker.setTarget(targetChunkX * 16 + 8, targetChunkZ * 16 + 8, (int) Math.round(altitude));
+            markerActive = SpiralWaypointMarker.setTarget(flyTargetChunkX * 16 + 8, flyTargetChunkZ * 16 + 8, (int) Math.round(altitude));
         }
-        phase = String.format(Locale.ROOT, "flying to spiral missing chunk (%d,%d), index=%d", targetChunkX, targetChunkZ, flyTargetIndex);
-        boolean arrived = reachTarget(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
+        phase = String.format(Locale.ROOT, "flying to nearest unsearched chunk (%d,%d), distance=%d chunks", flyTargetChunkX, flyTargetChunkZ, current.distanceChunks);
+        boolean arrived = reachTarget(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, speedPerTick);
         if (arrived) {
-            dwellTargetIndex = flyTargetIndex;
-            flyTargetIndex = -1L;
-            dwellTicks = 0;
-            phase = String.format(Locale.ROOT, "docked at chunk (%d,%d), waiting 1s capture", targetChunkX, targetChunkZ);
+            startDwell(flyTargetChunkX, flyTargetChunkZ);
         }
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
 
+    private void startDwell(int chunkX, int chunkZ) {
+        hasFlyTarget = false;
+        dwelling = true;
+        dwellChunkX = chunkX;
+        dwellChunkZ = chunkZ;
+        dwellTicks = 0;
+        phase = String.format(Locale.ROOT, "docked at chunk (%d,%d), waiting 1s capture", chunkX, chunkZ);
+    }
+
     private PathingCommand tickDwell(LocalPlayer player, Vec3 pos, double speedPerTick) {
-        long key = chunkAt(dwellTargetIndex);
-        int chunkX = XaeroSurfaceMap.unpackX(key);
-        int chunkZ = XaeroSurfaceMap.unpackZ(key);
+        int chunkX = dwellChunkX;
+        int chunkZ = dwellChunkZ;
         if (manualMode) {
             // Manual mode: do not touch velocity. If the player leaves the
             // arrival circle, restart the docking wait.
@@ -358,12 +427,13 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         dwellTicks++;
         if (dwellTicks >= CAPTURE_INTERVAL_TICKS) {
             markCaptureFootprint(chunkX, chunkZ);
-            visitedChunks.add(key);
-            scanCursor = Math.max(scanCursor, dwellTargetIndex + 1L);
-            dwellTargetIndex = -1L;
+            visitedChunks.add(XaeroSurfaceMap.pack(chunkX, chunkZ));
+            dwelling = false;
             dwellTicks = 0;
             clearMarker();
-            phase = "spiral fill scan";
+            // Next search starts from the player's new position.
+            searchAwaitId = -1L;
+            phase = "nearest unsearched chunk search";
         }
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
@@ -446,7 +516,7 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
     private void complete() {
         SpiralExploreResume.clear();
         stop(true);
-        logDirect(String.format(Locale.ROOT, "Auto map fill finished: no unsearched surface chunks remain in spiral radius %d chunks.", outerRadiusChunks));
+        logDirect(String.format(Locale.ROOT, "Auto map fill finished: no unsearched surface chunks remain in radius %d chunks.", outerRadiusChunks));
     }
 
     private void stop(boolean zeroVelocity) {
@@ -471,21 +541,21 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         String scanState;
         if (scanError != null) {
             scanState = "ERROR " + scanError;
-        } else if (s == null || s.generation != generation) {
-            scanState = "waiting for scan";
+        } else if (s == null || s.generation != generation || s.requestId != searchAwaitId) {
+            scanState = "waiting for nearest-gap search";
+        } else if (!s.found) {
+            scanState = "no unsearched chunks remain";
         } else {
-            scanState = String.format(Locale.ROOT, "cursor=%d/%d, nextMissingIndex=%d", s.cursor, totalScanChunks, s.nextMissingIndex);
+            scanState = String.format(Locale.ROOT, "nearestMissing=(%d,%d) distance=%d chunks", s.chunkX, s.chunkZ, s.distanceChunks);
         }
         String target = "(none)";
-        if (dwellTargetIndex >= 0L) {
-            long key = chunkAt(dwellTargetIndex);
-            target = String.format(Locale.ROOT, "docked at (%d,%d) chunk center; dwell %d/%d ticks", XaeroSurfaceMap.unpackX(key), XaeroSurfaceMap.unpackZ(key), dwellTicks, CAPTURE_INTERVAL_TICKS);
-        } else if (flyTargetIndex >= 0L) {
-            long key = chunkAt(flyTargetIndex);
-            target = String.format(Locale.ROOT, "chunk center=(%.0f, %.0f) block (index=%d)", XaeroSurfaceMap.unpackX(key) * 16.0 + 8.0, XaeroSurfaceMap.unpackZ(key) * 16.0 + 8.0, flyTargetIndex);
+        if (dwelling) {
+            target = String.format(Locale.ROOT, "docked at (%d,%d) chunk center; dwell %d/%d ticks", dwellChunkX, dwellChunkZ, dwellTicks, CAPTURE_INTERVAL_TICKS);
+        } else if (hasFlyTarget) {
+            target = String.format(Locale.ROOT, "chunk center=(%.0f, %.0f) block", flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0);
         }
-        return String.format(Locale.ROOT, "Auto map fill: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, radius=%d chunks, Y=%.2f, speed=%.2f blocks/s, XaeroFolder=%s",
-                phase, scanState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, outerRadiusChunks, altitude, speedBlocksPerSecond, mapDirectory);
+        return String.format(Locale.ROOT, "Auto map fill: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, radius=%d chunks, Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s, XaeroFolder=%s",
+                phase, scanState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, outerRadiusChunks, altitude, speedBlocksPerSecond, manualMode, markPoint, mapDirectory);
     }
 
     private static double clamp(double value, double min, double max) {
@@ -522,14 +592,20 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
 
     private static final class FillSnapshot {
         final int generation;
-        final long cursor;
-        final long nextMissingIndex;
+        final long requestId;
+        final boolean found;
+        final int chunkX;
+        final int chunkZ;
+        final int distanceChunks;
         final String error;
 
-        FillSnapshot(int generation, long cursor, long nextMissingIndex, String error) {
+        FillSnapshot(int generation, long requestId, boolean found, int chunkX, int chunkZ, int distanceChunks, String error) {
             this.generation = generation;
-            this.cursor = cursor;
-            this.nextMissingIndex = nextMissingIndex;
+            this.requestId = requestId;
+            this.found = found;
+            this.chunkX = chunkX;
+            this.chunkZ = chunkZ;
+            this.distanceChunks = distanceChunks;
             this.error = error;
         }
     }

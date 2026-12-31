@@ -31,9 +31,10 @@ import java.util.Locale;
 import java.util.stream.Stream;
 
 /**
- * Fill holes in the Xaero surface map: scan the square [-R, R]^2 in unit-step
- * square-spiral order, fly directly to the first unsearched chunk, dock there
- * for one second, then continue after that chunk in spiral order.
+ * Fill holes in the Xaero surface map: each time, search outward from the
+ * player's current chunk for the nearest unsearched chunk inside
+ * [-R, R]^2, fly directly to its center, dock there for one second, then
+ * search again from the player's new position.
  */
 public class SpiralFillCommand extends Command {
 
@@ -106,7 +107,7 @@ public class SpiralFillCommand extends Command {
         fill.start(requestedOuter, altitude, speed, manualMode, markPoint, ctx.minecraft().gameDirectory.toPath());
         logDirect(String.format(
                 Locale.ROOT,
-                "Auto map fill started: unit square spiral inside radius=%d chunks (%d chunks), Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. Finds the first unsearched chunk in spiral order, goes to its center and docks there for 1 second. Use #stop to stop or #mapfill status to check.",
+                "Auto map fill started: nearest-gap search inside radius=%d chunks (%d chunks), Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. Each time it finds the nearest unsearched chunk to the player, goes to its center and docks there for 1 second. Use #stop to stop or #mapfill status to check.",
                 requestedOuter, total, altitude, speed, manualMode, markPoint
         ));
     }
@@ -122,16 +123,16 @@ public class SpiralFillCommand extends Command {
 
     @Override
     public String getShortDesc() {
-        return "Fill unsearched map chunks in square-spiral order";
+        return "Fill the nearest unsearched map chunk, repeating from the player's position";
     }
 
     @Override
     public List<String> getLongDesc() {
         return Arrays.asList(
                 "Reads Xaero World Map surface files in a background thread and flies to chunks that have no saved surface data.",
-                "Chunks are searched in unit-step square-spiral index order over the square [-outerRadius, +outerRadius] centred on chunk (0,0).",
-                "The first unsearched chunk in spiral order is flown to directly (chunk center = cx*16+8, cz*16+8), the bot docks there for about one second so Xaero's centered 9x9 capture happens, then scanning continues after that index.",
-                "This is a simple hole-filling mode intended to patch gaps inside an already explored area (for example after the outline sweep). It does not optimise its path.",
+                "Each time it needs a target, it searches outward from the player's current chunk in expanding Chebyshev rings over the square [-outerRadius, +outerRadius] and picks the nearest unsearched chunk (ties broken by Euclidean distance).",
+                "The bot flies directly to that chunk center (cx*16+8, cz*16+8), docks there for about one second so Xaero's centered 9x9 capture happens, then searches again from the player's new position.",
+                "This is a simple hole-filling mode intended to patch gaps inside an already explored area (for example after the outline sweep).",
                 "",
                 "Usage:",
                 "> mapfill <outerRadiusChunks> [altitude] [speedBlocksPerSecond] [manual] [markPoint]",
