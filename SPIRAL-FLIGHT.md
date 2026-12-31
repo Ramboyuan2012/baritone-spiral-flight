@@ -15,7 +15,7 @@
 ## 一、自动探索 Xaero 未搜索区块：`#autospiral`
 
 ```text
-#autospiral <外半径(区块)> [间距(区块)] [Y高度] [速度格/秒] [cw|ccw]
+#autospiral <外半径(区块)> [间距(区块)] [Y高度] [速度格/秒] [cw|ccw] [manual] [markPoint]
 #autospiral status
 #autospiral stop
 ```
@@ -99,7 +99,7 @@ baritone.process.SpiralExploreResume.clear()
 描边包围只往已探索区域的外边界扩张，内部的零星空洞它不会专门去补。`#mapfill` 是一个简单的补洞模式：
 
 ```text
-#mapfill <外半径(区块)> [Y高度] [速度格/秒]
+#mapfill <外半径(区块)> [Y高度] [速度格/秒] [manual] [markPoint]
 #mapfill status
 #mapfill stop
 ```
@@ -121,6 +121,22 @@ baritone.process.SpiralExploreResume.clear()
 - 现在 `#autospiral` / `#mapfill` 在 `mayFly` 暂时为 false 时最多等 **200 tick（10 秒）**，期间只暂停不动；10 秒后仍为 false 才报错停止。
 - 配套重连模组 v1.0.1 也会等 `mayFly` 变 true 后再等 1 秒才调用 `resumeSuspendedTask()`。只升级扫描模组也能被 200 tick 宽限兜住，但建议两个一起更新。
 
+### 手动模式与 Xaero 地图标点（v1.20.0-spiral.15）
+
+三个命令末尾各新增两个 bool 参数（`true`/`false`，也接受 `1`/`0`、`yes`/`no`、`on`/`off`）：
+
+```text
+#autospiral <外半径> [间距] [Y] [速度] [cw|ccw] [manual] [markPoint]
+#mapfill    <外半径> [Y] [速度] [manual] [markPoint]
+#spiral     <外半径> [间距] [Y] [速度] [cw|ccw] [manual] [markPoint]
+```
+
+- `manual`：`true` 时 bot **不接管操作**——不设置速度、不改朝向、不强制开启飞行，也不需要 `mayFly`。目标选择和推进仍按原逻辑；玩家水平距离目标区块中心 ≤4 格时视为到达，自动换下一个目标。
+- `markPoint`：`true` 时在 Xaero 地图上把**当前目标区块的中心**标为路点，名字 `X`，浅灰色（`WaypointColor.GRAY`）。目标变化时先删掉旧 X 再标新 X；任务停止/完成时也会删掉 X。
+- 示例：`#autospiral 64 3 200 20 cw true true`（手动+标点）；`#mapfill 64 200 20 false true`（自动飞+标点）；`#spiral 32 4 200 20 cw false false`（全自动、不标点）。
+- 想只看标点不手动，第一个 bool 给 `false`；两个 bool 都可省略，默认都是 `false`。
+- 路点写在 Xaero 当前世界的 waypoint set 里（名字 `X`），由 Xaero's Minimap 提供显示。
+
 ### 自动探索注意事项
 
 - 后台线程是 daemon 线程，停止命令或 `#stop` 会让它结束；不会阻止游戏退出。
@@ -137,7 +153,7 @@ baritone.process.SpiralExploreResume.clear()
 这条命令是前一版的纯手动固定路线，仍然可用。它**不读 Xaero 文件**，也不会自动寻找缺口。
 
 ```text
-#spiral <外半径(区块)> [间距(区块)] [Y高度] [速度格/秒] [cw|ccw]
+#spiral <外半径(区块)> [间距(区块)] [Y高度] [速度格/秒] [cw|ccw] [manual] [markPoint]
 #spiral status
 #spiral stop
 ```

@@ -50,7 +50,7 @@ public class SpiralCommand extends Command {
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
-        args.requireMax(5);
+        args.requireMax(7);
         if (args.hasAny() && args.peekString().equalsIgnoreCase("stop")) {
             args.requireExactly(1);
             baritone.getPathingBehavior().cancelEverything();
@@ -89,13 +89,21 @@ public class SpiralCommand extends Command {
                 throw new CommandInvalidStateException("direction must be cw or ccw");
             }
         }
+        boolean manualMode = false;
+        boolean markPoint = false;
+        if (args.hasAny()) {
+            manualMode = CommandBools.parse(args);
+        }
+        if (args.hasAny()) {
+            markPoint = CommandBools.parse(args);
+        }
         args.requireMax(0);
 
         LocalPlayer player = ctx.player();
         if (player == null) {
             throw new CommandInvalidStateException("No local player");
         }
-        if (!player.getAbilities().mayfly) {
+        if (!manualMode && !player.getAbilities().mayfly) {
             throw new CommandInvalidStateException("Creative flight is not available (mayFly is false). Switch to creative mode on a server that allows it first.");
         }
         if (Double.isNaN(altitude)) {
@@ -114,12 +122,12 @@ public class SpiralCommand extends Command {
         // Stop existing Baritone tasks before taking over movement. This also
         // stops a previously running spiral through onLostControl().
         baritone.getPathingBehavior().cancelEverything();
-        spiral.start(outerChunks, spacingChunks, altitude, speed, clockwise);
+        spiral.start(outerChunks, spacingChunks, altitude, speed, clockwise, manualMode, markPoint);
         logDirect(String.format(
                 Locale.ROOT,
-                "Square spiral flight started: centre=(0,0) blocks, outer=%.3f chunks (%.1f blocks, %d full rings), spacing=%.3f chunks (%.1f blocks), Y=%.2f, speed=%.2f blocks/s, direction=%s. Chunk point (cx,cz) = block (cx*16, cz*16). Route: (0,0)->(%.3f,0)->(%.3f,%.3f)->... Use #stop to stop or #spiral status to check.",
+                "Square spiral flight started: centre=(0,0) blocks, outer=%.3f chunks (%.1f blocks, %d full rings), spacing=%.3f chunks (%.1f blocks), Y=%.2f, speed=%.2f blocks/s, direction=%s, manual=%s, markPoint=%s. Chunk point (cx,cz) = block (cx*16, cz*16). Route: (0,0)->(%.3f,0)->(%.3f,%.3f)->... Use #stop to stop or #spiral status to check.",
                 effectiveOuterChunks, outerBlocks, rings, spacingChunks, spacingBlocks, altitude, speed,
-                clockwise ? "cw" : "ccw", spacingChunks, spacingChunks, spacingChunks
+                clockwise ? "cw" : "ccw", manualMode, markPoint, spacingChunks, spacingChunks, spacingChunks
         ));
         if (Math.abs(effectiveOuterChunks - outerChunks) > 1.0E-7) {
             logDirect(String.format(Locale.ROOT, "Note: outerRadius was rounded down to %.3f chunks so the final square ring is complete.", effectiveOuterChunks));
@@ -148,16 +156,18 @@ public class SpiralCommand extends Command {
                 "This only controls movement (turn, altitude, speed); map recording is not handled.",
                 "",
                 "Usage:",
-                "> spiral <outerRadiusChunks> [spacingChunks] [altitude] [speedBlocksPerSecond] [cw|ccw]",
+                "> spiral <outerRadiusChunks> [spacingChunks] [altitude] [speedBlocksPerSecond] [cw|ccw] [manual] [markPoint]",
                 "> spiral status",
                 "> spiral stop",
                 "",
                 "Defaults: spacing=3 chunks, altitude=current Y, speed=4 blocks/second, direction=cw.",
+                "manual=true: the bot does not take over movement; you fly, and a waypoint counts as reached when you are within 4 blocks horizontally of its chunk center.",
+                "markPoint=true: the current target's chunk center is shown on Xaero's map as a light-grey waypoint named X. The old waypoint is removed when the target changes.",
                 "With spacing 3 and cw the route is: (0,0)->(3,0)->(3,3)->(-3,3)->(-3,-3)->(6,-3)->(6,6)->... in chunk coordinates.",
                 "outerRadius is rounded down to a whole number of rings so the final square is complete.",
                 "The last waypoint is (-outerRadius,-outerRadius) for cw and (-outerRadius,+outerRadius) for ccw, in chunks.",
                 "Use cw or ccw as the final argument. If you pass a direction you must pass altitude and speed before it.",
-                "Requires creative flight permission (mayFly). Keep movement keys released while it is active."
+                "Automatic mode requires creative flight permission (mayFly) and movement keys should be released."
         );
     }
 }

@@ -60,6 +60,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private static final long SCAN_REFRESH_MS = 180L;
     /** Ticks to wait for the server to sync creative-flight permission after a world join/resume. */
     private static final int MAYFLY_GRACE_TICKS = 200;
+    /** In manual mode the player is considered arrived when this close (horizontally) to the target center. */
+    private static final double MANUAL_ARRIVAL_RADIUS = 4.0;
 
     private final IBaritone baritone;
 
@@ -81,6 +83,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private double altitude;
     private double speedBlocksPerSecond;
     private boolean clockwise;
+    private boolean manualMode;
+    private boolean markPoint;
     private Path gameDirectory;
 
     // Accessed only on the client thread.
@@ -92,6 +96,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     private int flyTargetChunkZ;
     private int ticksUntilNextCapture;
     private int mayFlyWaitTicks;
+    private boolean markerActive;
     private Thread scannerThread;
 
     public SpiralExploreProcess(IBaritone baritone) {
@@ -129,7 +134,7 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         return Double.isFinite(value) && Math.abs(value - Math.rint(value)) < 1.0E-9;
     }
 
-    public void start(int requestedOuterChunks, int spacingChunks, double altitude, double speedBlocksPerSecond, boolean clockwise, Path gameDirectory) {
+    public void start(int requestedOuterChunks, int spacingChunks, double altitude, double speedBlocksPerSecond, boolean clockwise, boolean manualMode, boolean markPoint, Path gameDirectory) {
         stopWorker();
         this.generation++;
         this.spacingChunks = spacingChunks;
@@ -138,6 +143,8 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.altitude = altitude;
         this.speedBlocksPerSecond = speedBlocksPerSecond;
         this.clockwise = clockwise;
+        this.manualMode = manualMode;
+        this.markPoint = markPoint;
         this.gameDirectory = gameDirectory;
         this.visitedChunks = ConcurrentHashMap.newKeySet();
         this.outlineRequestSerial = 0L;
@@ -148,10 +155,11 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         this.hasFlyTarget = false;
         this.ticksUntilNextCapture = 0;
         this.mayFlyWaitTicks = 0;
+        this.markerActive = false;
         this.scanError = null;
         this.phase = "waiting for Xaero scan";
         this.mapDirectory = "(not located yet)";
-        SpiralExploreResume.onTaskStarted(this, () -> start(this.outerRadiusChunks, this.spacingChunks, this.altitude, this.speedBlocksPerSecond, this.clockwise, this.gameDirectory));
+        SpiralExploreResume.onTaskStarted(this, () -> start(this.outerRadiusChunks, this.spacingChunks, this.altitude, this.speedBlocksPerSecond, this.clockwise, this.manualMode, this.markPoint, this.gameDirectory));
         this.active = true;
         final int workerGeneration = this.generation;
         scannerThread = new Thread(() -> scanLoop(workerGeneration), "Baritone-Spiral-Xaero-Scanner");
@@ -414,19 +422,21 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
             stop(false);
             return null;
         }
-        if (!player.getAbilities().mayfly) {
-            if (mayFlyWaitTicks < MAYFLY_GRACE_TICKS) {
-                mayFlyWaitTicks++;
-                phase = "waiting for creative-flight permission (mayFly)";
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        if (!manualMode) {
+            if (!player.getAbilities().mayfly) {
+                if (mayFlyWaitTicks < MAYFLY_GRACE_TICKS) {
+                    mayFlyWaitTicks++;
+                    phase = "waiting for creative-flight permission (mayFly)";
+                    return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+                }
+                abort("Spiral exploration stopped: this player does not have creative-flight permission (mayFly is false)");
+                return null;
             }
-            abort("Spiral exploration stopped: this player does not have creative-flight permission (mayFly is false)");
-            return null;
-        }
-        mayFlyWaitTicks = 0;
-        if (!player.getAbilities().flying) {
-            player.getAbilities().flying = true;
-            player.onUpdateAbilities();
+            mayFlyWaitTicks = 0;
+            if (!player.getAbilities().flying) {
+                player.getAbilities().flying = true;
+                player.onUpdateAbilities();
+            }
         }
 
         Vec3 pos = player.position();
@@ -449,10 +459,14 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         }
 
         if (hasFlyTarget) {
-            boolean arrived = flyToward(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, speedPerTick);
+            if (markPoint && !markerActive) {
+                markerActive = SpiralWaypointMarker.setTarget(flyTargetChunkX * 16 + 8, flyTargetChunkZ * 16 + 8, (int) Math.round(altitude));
+            }
+            boolean arrived = reachTarget(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, flyTargetChunkX, flyTargetChunkZ, speedPerTick);
             if (arrived) {
                 hasFlyTarget = false;
                 waypointIndex++;
+                clearMarker();
             }
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
@@ -490,13 +504,38 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
         flyTargetChunkX = targetX;
         flyTargetChunkZ = targetZ;
         hasFlyTarget = true;
+        if (markPoint) {
+            markerActive = SpiralWaypointMarker.setTarget(targetX * 16 + 8, targetZ * 16 + 8, (int) Math.round(altitude));
+        }
         phase = String.format(Locale.ROOT, "outlining boundary, waypoint %d/%d, target chunk (%d,%d)", waypointIndex + 1, plan.wx.length, targetX, targetZ);
-        boolean arrived = flyToward(player, pos, targetX * 16.0 + 8.0, targetZ * 16.0 + 8.0, speedPerTick);
+        boolean arrived = reachTarget(player, pos, targetX * 16.0 + 8.0, targetZ * 16.0 + 8.0, targetX, targetZ, speedPerTick);
         if (arrived) {
             hasFlyTarget = false;
             waypointIndex++;
+            clearMarker();
         }
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+    }
+
+    /**
+     * In automatic mode this flies the player to the point. In manual mode the
+     * player controls movement and is considered arrived once within a few
+     * blocks (horizontally) of the target chunk center.
+     */
+    private boolean reachTarget(LocalPlayer player, Vec3 pos, double targetX, double targetZ, int targetChunkX, int targetChunkZ, double speedPerTick) {
+        if (!manualMode) {
+            return flyToward(player, pos, targetX, targetZ, speedPerTick);
+        }
+        double dx = targetX - pos.x;
+        double dz = targetZ - pos.z;
+        return dx * dx + dz * dz <= MANUAL_ARRIVAL_RADIUS * MANUAL_ARRIVAL_RADIUS;
+    }
+
+    private void clearMarker() {
+        if (markerActive) {
+            SpiralWaypointMarker.clear();
+            markerActive = false;
+        }
     }
 
     /**
@@ -560,11 +599,12 @@ public final class SpiralExploreProcess implements IBaritoneProcess, Helper {
     }
 
     private void stop(boolean zeroVelocity) {
+        clearMarker();
         active = false;
         generation++;
         phase = "stopped";
         stopWorker();
-        if (zeroVelocity) {
+        if (zeroVelocity && !manualMode) {
             LocalPlayer player = baritone.getPlayerContext().player();
             if (player != null) {
                 player.setDeltaMovement(0.0, 0.0, 0.0);

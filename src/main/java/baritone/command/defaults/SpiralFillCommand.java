@@ -49,7 +49,7 @@ public class SpiralFillCommand extends Command {
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
-        args.requireMax(3);
+        args.requireMax(5);
         if (args.hasAny() && args.peekString().equalsIgnoreCase("stop")) {
             args.requireExactly(1);
             baritone.getPathingBehavior().cancelEverything();
@@ -73,13 +73,21 @@ public class SpiralFillCommand extends Command {
         if (args.hasAny()) {
             speed = args.getAs(Double.class);
         }
+        boolean manualMode = false;
+        boolean markPoint = false;
+        if (args.hasAny()) {
+            manualMode = CommandBools.parse(args);
+        }
+        if (args.hasAny()) {
+            markPoint = CommandBools.parse(args);
+        }
         args.requireMax(0);
 
         LocalPlayer player = ctx.player();
         if (player == null) {
             throw new CommandInvalidStateException("No local player");
         }
-        if (!player.getAbilities().mayfly) {
+        if (!manualMode && !player.getAbilities().mayfly) {
             throw new CommandInvalidStateException("Creative flight is not available (mayFly is false). Switch to creative mode on a server that allows it first.");
         }
         if (Double.isNaN(altitude)) {
@@ -95,11 +103,11 @@ public class SpiralFillCommand extends Command {
         long total = side * side;
 
         baritone.getPathingBehavior().cancelEverything();
-        fill.start(requestedOuter, altitude, speed, ctx.minecraft().gameDirectory.toPath());
+        fill.start(requestedOuter, altitude, speed, manualMode, markPoint, ctx.minecraft().gameDirectory.toPath());
         logDirect(String.format(
                 Locale.ROOT,
-                "Auto map fill started: unit square spiral inside radius=%d chunks (%d chunks), Y=%.2f, speed=%.2f blocks/s. Finds the first unsearched chunk in spiral order, flies to its center and docks there for 1 second. Use #stop to stop or #mapfill status to check.",
-                requestedOuter, total, altitude, speed
+                "Auto map fill started: unit square spiral inside radius=%d chunks (%d chunks), Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. Finds the first unsearched chunk in spiral order, goes to its center and docks there for 1 second. Use #stop to stop or #mapfill status to check.",
+                requestedOuter, total, altitude, speed, manualMode, markPoint
         ));
     }
 
@@ -126,13 +134,15 @@ public class SpiralFillCommand extends Command {
                 "This is a simple hole-filling mode intended to patch gaps inside an already explored area (for example after the outline sweep). It does not optimise its path.",
                 "",
                 "Usage:",
-                "> mapfill <outerRadiusChunks> [altitude] [speedBlocksPerSecond]",
+                "> mapfill <outerRadiusChunks> [altitude] [speedBlocksPerSecond] [manual] [markPoint]",
                 "> mapfill status",
                 "> mapfill stop",
                 "",
                 "Also available as: fillmap, autofill, spiralfill.",
                 "outerRadiusChunks must be a positive whole number of chunks (1 chunk = 16 blocks).",
                 "Defaults: altitude=current Y, speed=4 blocks/second.",
+                "manual=true: the bot does not take over movement; you fly, and a target counts as reached when you are within 4 blocks horizontally of its chunk center (stay in that circle for the 1 second docking).",
+                "markPoint=true: the current target's chunk center is shown on Xaero's map as a light-grey waypoint named X. The old waypoint is removed when the target changes.",
                 "Requires Xaero's World Map to be installed and creative flight permission (mayFly)."
         );
     }

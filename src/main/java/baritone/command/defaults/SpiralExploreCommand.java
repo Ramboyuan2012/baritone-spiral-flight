@@ -48,7 +48,7 @@ public class SpiralExploreCommand extends Command {
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
-        args.requireMax(5);
+        args.requireMax(7);
         if (args.hasAny() && args.peekString().equalsIgnoreCase("stop")) {
             args.requireExactly(1);
             baritone.getPathingBehavior().cancelEverything();
@@ -87,13 +87,21 @@ public class SpiralExploreCommand extends Command {
                 throw new CommandInvalidStateException("direction must be cw or ccw");
             }
         }
+        boolean manualMode = false;
+        boolean markPoint = false;
+        if (args.hasAny()) {
+            manualMode = CommandBools.parse(args);
+        }
+        if (args.hasAny()) {
+            markPoint = CommandBools.parse(args);
+        }
         args.requireMax(0);
 
         LocalPlayer player = ctx.player();
         if (player == null) {
             throw new CommandInvalidStateException("No local player");
         }
-        if (!player.getAbilities().mayfly) {
+        if (!manualMode && !player.getAbilities().mayfly) {
             throw new CommandInvalidStateException("Creative flight is not available (mayFly is false). Switch to creative mode on a server that allows it first.");
         }
         if (Double.isNaN(altitude)) {
@@ -112,11 +120,11 @@ public class SpiralExploreCommand extends Command {
         long total = side * side;
 
         baritone.getPathingBehavior().cancelEverything();
-        explore.start(requestedOuter, spacing, altitude, speed, clockwise, ctx.minecraft().gameDirectory.toPath());
+        explore.start(requestedOuter, spacing, altitude, speed, clockwise, manualMode, markPoint, ctx.minecraft().gameDirectory.toPath());
         logDirect(String.format(
                 Locale.ROOT,
-                "Auto spiral started: Xaero surface map; outline-surround sweep of square radius=%d chunks (%d chunks), outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s. Each lap traces the explored-area boundary offset %d chunks outward (~8 chunks grown per lap). Use #stop to stop or #autospiral status to check.",
-                effectiveOuter, total, effectiveOuter, rings, altitude, speed, clockwise ? "cw" : "ccw", SpiralExploreProcess.OUTLINE_OFFSET_CHUNKS
+                "Auto spiral started: Xaero surface map; outline-surround sweep of square radius=%d chunks (%d chunks), outer=%d chunks (%d rings), Y=%.2f, speed=%.2f blocks/s, direction=%s, manual=%s, markPoint=%s. Each lap traces the explored-area boundary offset %d chunks outward (~8 chunks grown per lap). Use #stop to stop or #autospiral status to check.",
+                effectiveOuter, total, effectiveOuter, rings, altitude, speed, clockwise ? "cw" : "ccw", manualMode, markPoint, SpiralExploreProcess.OUTLINE_OFFSET_CHUNKS
         ));
         if (effectiveOuter != requestedOuter) {
             logDirect(String.format(Locale.ROOT, "Note: outerRadius was rounded down from %d to %d chunks to keep whole spiral rings.", requestedOuter, effectiveOuter));
@@ -146,13 +154,15 @@ public class SpiralExploreCommand extends Command {
                 "Recently entered chunks are overlaid as searched so Xaero's disk-write delay does not cause immediate revisits. Cave map data is ignored.",
                 "",
                 "Usage:",
-                "> autospiral <outerRadiusChunks> [spacingChunks] [altitude] [speedBlocksPerSecond] [cw|ccw]",
+                "> autospiral <outerRadiusChunks> [spacingChunks] [altitude] [speedBlocksPerSecond] [cw|ccw] [manual] [markPoint]",
                 "> autospiral status",
                 "> autospiral stop",
                 "",
                 "outerRadiusChunks and spacingChunks must be positive whole numbers of chunks (1 chunk = 16 blocks).",
                 "There is no scan-area/chunk-count cap; one boundary lap is traced at a time on the worker thread.",
                 "Defaults: spacing=3 chunks, altitude=current Y, speed=4 blocks/second, direction=cw.",
+                "manual=true: the bot does not take over movement; you fly, and a target counts as reached when you are within 4 blocks horizontally of its chunk center.",
+                "markPoint=true: the current target's chunk center is shown on Xaero's map as a light-grey waypoint named X. The old waypoint is removed when the target changes.",
                 "Requires Xaero's World Map to be installed and creative flight permission (mayFly)."
         );
     }

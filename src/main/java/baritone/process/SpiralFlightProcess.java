@@ -48,6 +48,7 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
     private static final int MAX_RINGS = 10000;
+    private static final double MANUAL_ARRIVAL_RADIUS = 4.0;
 
     private final IBaritone baritone;
 
@@ -59,10 +60,15 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
     private double altitude;
     private double speedBlocksPerSecond;
     private boolean clockwise;
+    private boolean manualMode;
+    private boolean markPoint;
 
     private List<double[]> waypoints;
     private int waypointIndex;
     private boolean finishPending;
+    private boolean markerActive;
+    private int markerChunkX = Integer.MIN_VALUE;
+    private int markerChunkZ = Integer.MIN_VALUE;
 
     public SpiralFlightProcess(IBaritone baritone) {
         this.baritone = baritone;
@@ -118,7 +124,7 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
         return result;
     }
 
-    public void start(double requestedOuterChunks, double spacingChunks, double altitude, double speedBlocksPerSecond, boolean clockwise) {
+    public void start(double requestedOuterChunks, double spacingChunks, double altitude, double speedBlocksPerSecond, boolean clockwise, boolean manualMode, boolean markPoint) {
         this.requestedOuterChunks = requestedOuterChunks;
         this.spacingChunks = spacingChunks;
         this.ringCount = (int) Math.floor(requestedOuterChunks / spacingChunks + 1.0E-9);
@@ -126,9 +132,14 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
         this.altitude = altitude;
         this.speedBlocksPerSecond = speedBlocksPerSecond;
         this.clockwise = clockwise;
+        this.manualMode = manualMode;
+        this.markPoint = markPoint;
         this.waypoints = buildWaypoints(spacingChunks, ringCount, clockwise);
         this.waypointIndex = 0;
         this.finishPending = false;
+        this.markerActive = false;
+        this.markerChunkX = Integer.MIN_VALUE;
+        this.markerChunkZ = Integer.MIN_VALUE;
         this.active = true;
     }
 
@@ -172,16 +183,18 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
             stop(false);
             return null;
         }
-        if (!player.getAbilities().mayfly) {
-            abort("Spiral flight stopped: this player does not have creative-flight permission (mayFly is false)");
-            return null;
-        }
+        if (!manualMode) {
+            if (!player.getAbilities().mayfly) {
+                abort("Spiral flight stopped: this player does not have creative-flight permission (mayFly is false)");
+                return null;
+            }
 
-        // Directly enabling flying sends an abilities update to the server.
-        // The server only accepts this when it has granted mayFly (creative mode).
-        if (!player.getAbilities().flying) {
-            player.getAbilities().flying = true;
-            player.onUpdateAbilities();
+            // Directly enabling flying sends an abilities update to the server.
+            // The server only accepts this when it has granted mayFly (creative mode).
+            if (!player.getAbilities().flying) {
+                player.getAbilities().flying = true;
+                player.onUpdateAbilities();
+            }
         }
 
         Vec3 pos = player.position();
@@ -191,12 +204,14 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
             // The previous tick's velocity took us onto the final waypoint.
             // If an explicit target altitude was supplied, hold at the final
             // point until that altitude is reached before ending the task.
-            double remainingY = altitude - pos.y;
-            if (Math.abs(remainingY) > 0.05) {
-                double maxVertical = Math.min(0.25, speedPerTick * 0.75);
-                double vy = clamp(remainingY * 0.05, -maxVertical, maxVertical);
-                applyFlightVelocity(player, 0.0, 0.0, vy, speedPerTick);
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            if (!manualMode) {
+                double remainingY = altitude - pos.y;
+                if (Math.abs(remainingY) > 0.05) {
+                    double maxVertical = Math.min(0.25, speedPerTick * 0.75);
+                    double vy = clamp(remainingY * 0.05, -maxVertical, maxVertical);
+                    applyFlightVelocity(player, 0.0, 0.0, vy, speedPerTick);
+                    return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+                }
             }
             finish();
             return null;
@@ -208,6 +223,25 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
         }
 
         double[] target = waypoints.get(waypointIndex);
+        int targetChunkX = Math.floorDiv((int) Math.floor(target[0]), 16);
+        int targetChunkZ = Math.floorDiv((int) Math.floor(target[1]), 16);
+        double centerX = targetChunkX * 16.0 + 8.0;
+        double centerZ = targetChunkZ * 16.0 + 8.0;
+        updateMarker(targetChunkX, targetChunkZ);
+
+        if (manualMode) {
+            double dx = centerX - pos.x;
+            double dz = centerZ - pos.z;
+            if (dx * dx + dz * dz <= MANUAL_ARRIVAL_RADIUS * MANUAL_ARRIVAL_RADIUS) {
+                waypointIndex++;
+                clearMarker();
+                if (waypointIndex >= waypoints.size()) {
+                    finishPending = true;
+                }
+            }
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+
         double dx = target[0] - pos.x;
         double dz = target[1] - pos.z;
         double distance = Math.hypot(dx, dz);
@@ -219,6 +253,7 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
             vx = dx;
             vz = dz;
             waypointIndex++;
+            clearMarker();
             if (waypointIndex >= waypoints.size()) {
                 finishPending = true;
             }
@@ -235,6 +270,25 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
         // REQUEST_PAUSE keeps Baritone's walking path executor from replacing
         // our velocity with its own movement inputs or starting a new path.
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+    }
+
+    private void updateMarker(int chunkX, int chunkZ) {
+        if (!markPoint) {
+            return;
+        }
+        if (markerActive && markerChunkX == chunkX && markerChunkZ == chunkZ) {
+            return;
+        }
+        markerActive = SpiralWaypointMarker.setTarget(chunkX * 16 + 8, chunkZ * 16 + 8, (int) Math.round(altitude));
+        markerChunkX = chunkX;
+        markerChunkZ = chunkZ;
+    }
+
+    private void clearMarker() {
+        if (markerActive) {
+            SpiralWaypointMarker.clear();
+            markerActive = false;
+        }
     }
 
     private static void applyFlightVelocity(LocalPlayer player, double vx, double vz, double vy, double speedPerTick) {
@@ -256,8 +310,12 @@ public final class SpiralFlightProcess implements IBaritoneProcess, Helper {
     }
 
     private void stop(boolean zeroVelocity) {
+        clearMarker();
         active = false;
         if (!zeroVelocity) {
+            return;
+        }
+        if (manualMode) {
             return;
         }
         LocalPlayer player = baritone.getPlayerContext().player();
