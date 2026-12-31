@@ -78,9 +78,9 @@ xaero/world-map/<当前世界 store>/<当前维度目录>/<多世界目录>/区�
 
 **配套仓库：** <https://github.com/Ramboyuan2012/baritone-spiral-reconnect>
 
-- `#autospiral` / `#mapfill` 开始后，模组在内存里记住这次任务的参数（外半径、间距、高度、速度等）。
+- `#autospiral` / `#mapfill` 开始后，模组在内存里记住这次任务的参数（各自的高度、速度等；`#autospiral` 还包括外半径和间距）。
 - 断线导致世界卸载时，任务不会被当成“用户停止”，而是标记为 **suspended（被中断、可恢复）**。
-- 断线重连模组重新进入世界后，会调用公开 API `baritone.process.SpiralExploreResume.hasSuspendedTask()` / `resumeSuspendedTask()`，用原参数重新启动任务。`#autospiral` 会重新读 Xaero 数据后重建当前边界继续描；`#mapfill` 会重新从玩家当前位置找最近的未填充区块。
+- 断线重连模组重新进入世界后，会调用公开 API `baritone.process.SpiralExploreResume.hasSuspendedTask()` / `resumeSuspendedTask()`，用原参数重新启动任务。`#autospiral` 会重新读 Xaero 数据后重建当前边界继续描；`#mapfill` 会根据重新进入世界时的 Xaero 地图重新划定边界，再从玩家当前位置找最近的内部缺口。
 - 主动 `#stop`、`#autospiral stop`、任务完成、出错或死亡都会清空 suspended 状态，不会被错误恢复。
 - 重连模组 v1.0.2 起：从世界掉线后即使没有 `#autospiral` / `#mapfill` 任务也会自动重连；只有存在 suspended 任务时才做任务恢复。
 
@@ -94,26 +94,36 @@ baritone.process.SpiralExploreResume.clear()
 
 断线重连模组 JAR：`baritone-spiral-reconnect-1.0.2.jar`，和本扫描模组一起放进 `mods`。
 
-### 补充地图（补洞）：`#mapfill`（v1.20.0-spiral.13 起；v1.20.0-spiral.16 改为就近搜索）
+### 补充地图（补洞）：`#mapfill`（v1.20.0-spiral.13 起；v1.20.0-spiral.17 改为自动边界）
 
 描边包围只往已探索区域的外边界扩张，内部的零星空洞它不会专门去补。`#mapfill` 是一个简单的补洞模式：
 
 ```text
-#mapfill <外半径(区块)> [Y高度] [速度格/秒] [manual] [markPoint]
+#mapfill [Y高度] [速度格/秒] [manual] [markPoint]
 #mapfill status
 #mapfill stop
 ```
 
-别名：`fillmap`、`autofill`、`spiralfill`。默认高度为当前 Y、速度 4 方块/秒。
+别名：`fillmap`、`autofill`、`spiralfill`。默认高度为当前 Y、速度 4 方块/秒；**没有半径参数**。
 
-- 每次需要找目标时，以玩家**当前区块**为中心，在 `[-R, R]^2` 内按 Chebyshev 距离向外逐圈查找**离玩家最近**的未搜索区块（同一圈内按欧氏距离取最近）；
-- 找到后直接飞向这个区块的中心 `cx*16+8, cz*16+8`；
-- 到达后在中心**停靠约 1 秒**（20 tick），让 Xaero 完成一次居中的 9×9 采样；把这一圈 9×9 记入覆盖层；
-- 停靠结束后，以玩家**新的位置**重新检索最近的未搜索区块；整个方形范围都找不到未搜索区块时结束。
-- 它不优化路径、不要求效率；如果玩家离所有缺口都很远，逐圈检索可能较慢。
+**自动边界：**
+
+- 任务开始时读取当前维度 Xaero 的全部地表地图区块，自动找出已知地图的**最外圈轮廓**。
+- 已知区块本身以及被已知区块围住、与外部不连通的未探明区块，算作边界内；与外部连通的未探明区域算边界外（例如被切掉的右下象限、或已知地图之外还没探索过的区域）。
+- 搜索只遍历初始边界内由已知区块围出的空洞。边界外的未探明区块不会成为目标，也不会为它执行移动命令。
+- 边界在任务开始时确定；本次任务中不会因为飞过某处而重新扩大范围。断线恢复时会根据当时的地图重新划定。
+
+**流程：**
+
+- 每次以玩家**当前区块**为起点，在所有剩余内部空洞中按欧氏距离选最近的一个。若已经一个都不剩，任务结束。
+- 自动模式（`manual=false`）下，直接导航到目标区块中心 `cx*16+8, cz*16+8`；手动模式下不接管移动。
+- 每 **500ms** 到 Xaero 存档中检查一次当前目标区块是否已有地表数据（不再用 9×9 覆盖预测来判断目标是否完成）。
+- 一旦目标区块已探明，立即停止水平移动并**停留 100ms**；随后以玩家新位置重新搜索最近的未探明区块、导航前往。
+- `markPoint=true` 时，当前目标区块中心显示为浅灰色 `X` 路点。换目标时**先添加新 X，再删除旧 X**；任务结束或停止后删除 X。
+- 任务开始时的边界内全部区块都探明后自动结束。
 - 与 `#autospiral` 互斥：执行其中一个会取消另一个。同样支持断线重连后的自动续扫。
 
-典型用法：先用 `#autospiral <R> ...` 描边包围，结束后再用 `#mapfill <R>` 补内部空洞。
+典型用法：先用 `#autospiral <R> ...` 描边包围，结束后再用 `#mapfill` 补已知地图内部的空洞，例如 `#mapfill 200 20 false true`。
 
 ### 断线恢复时序修复（v1.20.0-spiral.14）
 
@@ -127,13 +137,13 @@ baritone.process.SpiralExploreResume.clear()
 
 ```text
 #autospiral <外半径> [间距] [Y] [速度] [cw|ccw] [manual] [markPoint]
-#mapfill    <外半径> [Y] [速度] [manual] [markPoint]
+#mapfill    [Y] [速度] [manual] [markPoint]
 #spiral     <外半径> [间距] [Y] [速度] [cw|ccw] [manual] [markPoint]
 ```
 
-- `manual`：`true` 时 bot **不接管操作**——不设置速度、不改朝向、不强制开启飞行，也不需要 `mayFly`。目标选择和推进仍按原逻辑；玩家水平距离目标区块中心 ≤4 格时视为到达，自动换下一个目标。
-- `markPoint`：`true` 时在 Xaero 地图上把**当前目标区块的中心**标为路点，名字 `X`，浅灰色（`WaypointColor.GRAY`）。目标变化时先删掉旧 X 再标新 X；任务停止/完成时也会删掉 X。
-- 示例：`#autospiral 64 3 200 20 cw true true`（手动+标点）；`#mapfill 64 200 20 false true`（自动飞+标点）；`#spiral 32 4 200 20 cw false false`（全自动、不标点）。
+- `manual`：`true` 时 bot **不接管操作**——不设置速度、不改朝向、不强制开启飞行，也不需要 `mayFly`。`#autospiral` / `#spiral` 仍以玩家水平距离目标区块中心 ≤4 格视为到达；`#mapfill` 则仍以 Xaero 实际探明目标区块为准，探明后停 100ms 再换下一个目标。
+- `markPoint`：`true` 时在 Xaero 地图上把**当前目标区块的中心**标为路点，名字 `X`，浅灰色（`WaypointColor.GRAY`）。目标变化时先加入新 X，再删掉旧 X；任务停止/完成时也会删掉 X。
+- 示例：`#autospiral 64 3 200 20 cw true true`（手动+标点）；`#mapfill 200 20 false true`（自动飞+标点）；`#spiral 32 4 200 20 cw false false`（全自动、不标点）。
 - 想只看标点不手动，第一个 bool 给 `false`；两个 bool 都可省略，默认都是 `false`。
 - 路点写在 Xaero 当前世界的 waypoint set 里（名字 `X`），由 Xaero's Minimap 提供显示。
 

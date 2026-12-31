@@ -65,7 +65,7 @@ public final class SpiralWaypointMarker {
                 return false;
             }
             Class<?> waypointClass = Class.forName("xaero.common.minimap.waypoints.Waypoint");
-            removeExistingX(ctx, waypointClass);
+            List<Object> oldWaypoints = existingX(ctx);
 
             Class<?> colorClass = Class.forName("xaero.hud.minimap.waypoint.WaypointColor");
             Object gray = colorClass.getField("GRAY").get(null);
@@ -74,6 +74,13 @@ public final class SpiralWaypointMarker {
 
             Method add = ctx.waypointSet.getClass().getMethod("add", waypointClass);
             add.invoke(ctx.waypointSet, waypoint);
+            // Add the new target first, then delete the previous X marker.
+            Method remove = ctx.waypointSet.getClass().getMethod("remove", waypointClass);
+            for (Object oldWaypoint : oldWaypoints) {
+                if (oldWaypoint != waypoint) {
+                    remove.invoke(ctx.waypointSet, oldWaypoint);
+                }
+            }
             save(ctx);
             return true;
         } catch (Throwable t) {
@@ -97,19 +104,24 @@ public final class SpiralWaypointMarker {
         }
     }
 
-    private static boolean removeExistingX(Context ctx, Class<?> waypointClass) throws Exception {
+    private static List<Object> existingX(Context ctx) throws Exception {
         Method getWaypoints = ctx.waypointSet.getClass().getMethod("getWaypoints");
         Object iterable = getWaypoints.invoke(ctx.waypointSet);
         if (!(iterable instanceof Iterable<?>)) {
-            return false;
+            return List.of();
         }
-        List<Object> toRemove = new ArrayList<>();
+        List<Object> existing = new ArrayList<>();
         for (Object waypoint : (Iterable<?>) iterable) {
             Method getName = waypoint.getClass().getMethod("getName");
             if (WAYPOINT_NAME.equals(getName.invoke(waypoint))) {
-                toRemove.add(waypoint);
+                existing.add(waypoint);
             }
         }
+        return existing;
+    }
+
+    private static boolean removeExistingX(Context ctx, Class<?> waypointClass) throws Exception {
+        List<Object> toRemove = existingX(ctx);
         if (toRemove.isEmpty()) {
             return false;
         }

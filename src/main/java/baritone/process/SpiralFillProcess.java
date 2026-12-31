@@ -25,52 +25,53 @@ import baritone.api.utils.Helper;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.world.phys.Vec3;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Map-fill mode: before each trip, searches outward from the player's current
- * chunk in expanding Chebyshev rings for the nearest chunk that Xaero has no
- * surface data for (ties are resolved by Euclidean distance to the player's
- * chunk). It then flies directly to that chunk's center, docks there for one
- * second (so Xaero's centered 9x9 capture is taken), and repeats the search
- * from the new position after docking.
+ * Map-fill mode for gaps inside the known Xaero surface map.
  * <p>
- * Unlike {@link SpiralExploreProcess} (which traces and expands the current
- * boundary), this mode is meant to patch holes left inside an already
- * explored area. It is deliberately simple and does not try to be efficient.
+ * The boundary is derived automatically from the outermost known map chunks:
+ * an unmapped chunk is inside the boundary only when it is enclosed by mapped
+ * chunks and cannot reach the outside through unmapped chunks. A missing area
+ * connected to the outside (for example a deleted quadrant or simply unexplored
+ * land beyond the map edge) is therefore never a target.
+ * <p>
+ * Each search picks the Euclidean-nearest remaining gap to the player's current
+ * chunk. The bot then flies to that chunk's center. The target chunk is polled
+ * through Xaero's files every 500 ms; once surface data exists for it, the bot
+ * holds for 100 ms, searches again from its new position, and repeats. With
+ * markPoint enabled, the current target is the single light-grey "X" waypoint:
+ * a new target's X is added before the previous target's X is removed.
  */
 public final class SpiralFillProcess implements IBaritoneProcess, Helper {
 
-    public static final int MAX_OUTER_RADIUS_CHUNKS = (Integer.MAX_VALUE - 1) / 2;
     public static final double BLOCKS_PER_CHUNK = 16.0;
-    public static final int CAPTURE_RADIUS_CHUNKS = 4;
-    public static final int CAPTURE_INTERVAL_TICKS = 20;
     private static final double MIN_SPEED = 0.1;
     private static final double MAX_SPEED = 20.0;
-    private static final long SCAN_REFRESH_MS = 180L;
+    /** How often the worker re-reads Xaero's region metadata for the target chunk. */
+    private static final long TARGET_POLL_INTERVAL_NANOS = 500_000_000L;
+    /** How long the bot waits after the target chunk becomes mapped. */
+    private static final long TARGET_SETTLE_NANOS = 100_000_000L;
+    private static final long WORKER_IDLE_SLEEP_MS = 25L;
     /** Ticks to wait for the server to sync creative-flight permission after a world join/resume. */
     private static final int MAYFLY_GRACE_TICKS = 200;
-    /** In manual mode the player is considered arrived when this close (horizontally) to the target center. */
-    private static final double MANUAL_ARRIVAL_RADIUS = 4.0;
 
     private final IBaritone baritone;
 
     private volatile boolean active;
     private volatile int generation;
-    /** Request serial written by the client; the scanner runs a fresh nearest search when it changes. */
-    private volatile long searchRequestId;
+    private volatile SearchRequest pendingSearch;
+    private volatile TargetPoll activeTargetPoll;
+    private volatile TargetStatus targetStatus;
     private volatile FillSnapshot snapshot;
+    private volatile String boundaryDescription = "(not scanned yet)";
     private volatile String mapDirectory = "(not located yet)";
     private volatile String scanError;
     private volatile String phase = "idle";
-    private volatile int playerChunkX;
-    private volatile int playerChunkZ;
-    private volatile Set<Long> visitedChunks = ConcurrentHashMap.newKeySet();
 
-    private int outerRadiusChunks;
     private double altitude;
     private double speedBlocksPerSecond;
     private boolean manualMode;
@@ -80,14 +81,13 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
     // Accessed only on the client thread.
     private long searchRequestSerial;
     private long searchAwaitId = -1L;
-    private boolean hasFlyTarget;
-    private int flyTargetChunkX;
-    private int flyTargetChunkZ;
+    private long targetToken;
+    private boolean hasTarget;
+    private int targetChunkX;
+    private int targetChunkZ;
+    private double targetDistanceChunks;
     private boolean dwelling;
-    private int dwellChunkX;
-    private int dwellChunkZ;
-    private int dwellTicks;
-    private int ticksUntilNextCapture;
+    private long dwellUntilNanos;
     private int mayFlyWaitTicks;
     private boolean markerActive;
     private Thread scannerThread;
@@ -96,13 +96,7 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         this.baritone = baritone;
     }
 
-    public static String validate(double outerRadiusChunks, double altitude, double speed) {
-        if (!isWholeNumber(outerRadiusChunks) || outerRadiusChunks < 1.0) {
-            return "outerRadius must be a positive whole number of chunks";
-        }
-        if (outerRadiusChunks > MAX_OUTER_RADIUS_CHUNKS) {
-            return "outerRadius exceeds the 32-bit chunk coordinate range";
-        }
+    public static String validate(double altitude, double speed) {
         if (!Double.isFinite(altitude)) {
             return "altitude must be a finite number";
         }
@@ -112,35 +106,36 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         return null;
     }
 
-    private static boolean isWholeNumber(double value) {
-        return Double.isFinite(value) && Math.abs(value - Math.rint(value)) < 1.0E-9;
-    }
-
-    public void start(int outerRadiusChunks, double altitude, double speedBlocksPerSecond, boolean manualMode, boolean markPoint, Path gameDirectory) {
+    public void start(double altitude, double speedBlocksPerSecond, boolean manualMode, boolean markPoint, Path gameDirectory) {
         stopWorker();
+        SpiralWaypointMarker.clear();
         this.generation++;
-        this.outerRadiusChunks = outerRadiusChunks;
         this.altitude = altitude;
         this.speedBlocksPerSecond = speedBlocksPerSecond;
         this.manualMode = manualMode;
         this.markPoint = markPoint;
         this.gameDirectory = gameDirectory;
-        this.visitedChunks = ConcurrentHashMap.newKeySet();
+        this.pendingSearch = null;
+        this.activeTargetPoll = null;
+        this.targetStatus = null;
+        this.snapshot = null;
+        this.boundaryDescription = "(scanning known Xaero map)";
+        this.mapDirectory = "(not located yet)";
+        this.scanError = null;
+        this.phase = "waiting for known-map boundary scan";
         this.searchRequestSerial = 0L;
         this.searchAwaitId = -1L;
-        this.searchRequestId = 0L;
-        this.snapshot = null;
-        this.hasFlyTarget = false;
+        this.targetToken = 0L;
+        this.hasTarget = false;
+        this.targetChunkX = 0;
+        this.targetChunkZ = 0;
+        this.targetDistanceChunks = 0.0;
         this.dwelling = false;
-        this.dwellTicks = 0;
-        this.ticksUntilNextCapture = 0;
+        this.dwellUntilNanos = 0L;
         this.mayFlyWaitTicks = 0;
         this.markerActive = false;
-        this.scanError = null;
-        this.mapDirectory = "(not located yet)";
-        this.phase = "waiting for nearest-gap search";
         this.active = true;
-        SpiralExploreResume.onTaskStarted(this, () -> start(this.outerRadiusChunks, this.altitude, this.speedBlocksPerSecond, this.manualMode, this.markPoint, this.gameDirectory));
+        SpiralExploreResume.onTaskStarted(this, () -> start(this.altitude, this.speedBlocksPerSecond, this.manualMode, this.markPoint, this.gameDirectory));
         final int workerGeneration = this.generation;
         scannerThread = new Thread(() -> scanLoop(workerGeneration), "Baritone-Spiral-Fill-Scanner");
         scannerThread.setDaemon(true);
@@ -149,39 +144,89 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
 
     private void scanLoop(int workerGeneration) {
         XaeroSurfaceMap map = null;
+        MapFillBoundary boundary = null;
         int consecutiveErrors = 0;
-        long lastRequest = -1L;
+        long lastProcessedSearchId = -1L;
+        long polledToken = -1L;
+        long nextPollNanos = 0L;
         while (active && generation == workerGeneration && !Thread.currentThread().isInterrupted()) {
             try {
                 if (map == null) {
                     map = new XaeroSurfaceMap(XaeroSurfaceMap.locateCurrent(gameDirectory));
                     mapDirectory = map.directory().toString();
+                    boundary = null;
+                    polledToken = -1L;
                 }
-                long requested = searchRequestId;
-                if (requested > 0L && requested != lastRequest) {
+
+                SearchRequest request = pendingSearch;
+                if (request != null && request.generation == workerGeneration
+                        && request.id != lastProcessedSearchId) {
+                    if (request != pendingSearch) {
+                        // A newer search superseded this one before it started.
+                        continue;
+                    }
                     map.beginScan();
-                    int pcx = playerChunkX;
-                    int pcz = playerChunkZ;
-                    FillSnapshot result = findNearest(map, workerGeneration, requested, pcx, pcz);
+                    if (boundary == null) {
+                        Set<Long> known = map.collectKnownChunks();
+                        MapFillBoundary.BuildResult built = MapFillBoundary.build(known);
+                        if (built.error != null) {
+                            if (active && generation == workerGeneration) {
+                                snapshot = new FillSnapshot(workerGeneration, request.id, false, 0, 0, 0.0, built.error);
+                                lastProcessedSearchId = request.id;
+                                boundaryDescription = "(boundary unavailable)";
+                                scanError = null;
+                                consecutiveErrors = 0;
+                            }
+                            continue;
+                        }
+                        boundary = built.boundary;
+                    }
+                    MapFillBoundary.Nearest nearest = boundary.findNearest(
+                            map, request.playerChunkX, request.playerChunkZ);
                     if (active && generation == workerGeneration) {
-                        snapshot = result;
-                        lastRequest = requested;
+                        if (nearest == null) {
+                            snapshot = new FillSnapshot(workerGeneration, request.id, false, 0, 0, 0.0, null);
+                        } else {
+                            snapshot = new FillSnapshot(workerGeneration, request.id, true,
+                                    nearest.chunkX, nearest.chunkZ, nearest.distanceChunks, null);
+                        }
+                        boundaryDescription = boundary.describe();
+                        lastProcessedSearchId = request.id;
                         scanError = null;
                         consecutiveErrors = 0;
                     }
                 }
-                Thread.sleep(SCAN_REFRESH_MS);
+
+                TargetPoll poll = activeTargetPoll;
+                if (poll != null) {
+                    long now = System.nanoTime();
+                    if (poll.token != polledToken) {
+                        polledToken = poll.token;
+                        nextPollNanos = now + TARGET_POLL_INTERVAL_NANOS;
+                    }
+                    if (now - nextPollNanos >= 0L) {
+                        if (poll == activeTargetPoll) {
+                            map.beginScan();
+                            boolean mapped = map.isMapped(poll.chunkX, poll.chunkZ);
+                            targetStatus = new TargetStatus(poll.token, mapped);
+                            scanError = null;
+                            consecutiveErrors = 0;
+                        }
+                        nextPollNanos = now + TARGET_POLL_INTERVAL_NANOS;
+                    }
+                }
+                Thread.sleep(WORKER_IDLE_SLEEP_MS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
             } catch (Throwable t) {
                 consecutiveErrors++;
-                if (consecutiveErrors >= 3) {
-                    if (active && generation == workerGeneration) {
-                        scanError = "Xaero scan failed: " + t;
-                    }
+                if (consecutiveErrors >= 3 && active && generation == workerGeneration) {
+                    scanError = "Xaero scan failed: " + t;
                 }
                 map = null;
+                boundary = null;
+                polledToken = -1L;
                 try {
                     Thread.sleep(200L);
                 } catch (InterruptedException e) {
@@ -190,102 +235,6 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
                 }
             }
         }
-    }
-
-    /**
-     * Searches outward from the player's chunk in expanding Chebyshev rings and
-     * returns the nearest unsearched chunk inside [-R, R]^2. Ties within a ring
-     * are resolved by the smallest Euclidean chunk distance, and the search
-     * stops as soon as no further ring could beat the current best.
-     */
-    private FillSnapshot findNearest(XaeroSurfaceMap map, int workerGeneration, long requestId, int pcx, int pcz) throws java.io.IOException {
-        int r = outerRadiusChunks;
-        long maxRing = Math.max(
-                Math.max(Math.abs((long) pcx + r), Math.abs((long) pcx - r)),
-                Math.max(Math.abs((long) pcz + r), Math.abs((long) pcz - r)));
-        double bestSq = Double.POSITIVE_INFINITY;
-        int bestX = 0;
-        int bestZ = 0;
-        boolean found = false;
-        for (long ring = 0L; ring <= maxRing; ring++) {
-            if (ring == 0L) {
-                double sq = candidateDistance(map, pcx, pcz, pcx, pcz);
-                if (sq < bestSq) {
-                    bestSq = sq;
-                    bestX = pcx;
-                    bestZ = pcz;
-                    found = true;
-                }
-            } else {
-                for (long dx = -ring; dx <= ring; dx++) {
-                    double sq = candidateDistance(map, pcx + dx, pcz - ring, pcx, pcz);
-                    if (sq < bestSq) {
-                        bestSq = sq;
-                        bestX = (int) (pcx + dx);
-                        bestZ = (int) (pcz - ring);
-                        found = true;
-                    }
-                    sq = candidateDistance(map, pcx + dx, pcz + ring, pcx, pcz);
-                    if (sq < bestSq) {
-                        bestSq = sq;
-                        bestX = (int) (pcx + dx);
-                        bestZ = (int) (pcz + ring);
-                        found = true;
-                    }
-                }
-                for (long dz = -(ring - 1); dz <= ring - 1; dz++) {
-                    double sq = candidateDistance(map, pcx - ring, pcz + dz, pcx, pcz);
-                    if (sq < bestSq) {
-                        bestSq = sq;
-                        bestX = (int) (pcx - ring);
-                        bestZ = (int) (pcz + dz);
-                        found = true;
-                    }
-                    sq = candidateDistance(map, pcx + ring, pcz + dz, pcx, pcz);
-                    if (sq < bestSq) {
-                        bestSq = sq;
-                        bestX = (int) (pcx + ring);
-                        bestZ = (int) (pcz + dz);
-                        found = true;
-                    }
-                }
-            }
-            if (found) {
-                if (bestSq == 0.0) {
-                    break;
-                }
-                double nextRingSq = (double) (ring + 1) * (double) (ring + 1);
-                if (nextRingSq > bestSq) {
-                    break;
-                }
-            }
-        }
-        if (!found) {
-            return new FillSnapshot(workerGeneration, requestId, false, 0, 0, 0, null);
-        }
-        int distance = (int) Math.ceil(Math.sqrt(bestSq));
-        return new FillSnapshot(workerGeneration, requestId, true, bestX, bestZ, distance, null);
-    }
-
-    /**
-     * @return squared chunk distance from the search center when (cx, cz) is an
-     * unsearched chunk inside the configured square; +infinity otherwise.
-     */
-    private double candidateDistance(XaeroSurfaceMap map, long cx, long cz, int pcx, int pcz) throws java.io.IOException {
-        int r = outerRadiusChunks;
-        if (cx < -r || cx > r || cz < -r || cz > r) {
-            return Double.POSITIVE_INFINITY;
-        }
-        long key = XaeroSurfaceMap.pack((int) cx, (int) cz);
-        if (visitedChunks.contains(key)) {
-            return Double.POSITIVE_INFINITY;
-        }
-        if (map.isMapped((int) cx, (int) cz)) {
-            return Double.POSITIVE_INFINITY;
-        }
-        double dx = (double) cx - pcx;
-        double dz = (double) cz - pcz;
-        return dx * dx + dz * dz;
     }
 
     private void stopWorker() {
@@ -333,147 +282,119 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
             }
         }
 
-        Vec3 pos = player.position();
-        double speedPerTick = speedBlocksPerSecond / 20.0;
-        int pcx = Math.floorDiv((int) Math.floor(pos.x), 16);
-        int pcz = Math.floorDiv((int) Math.floor(pos.z), 16);
-        this.playerChunkX = pcx;
-        this.playerChunkZ = pcz;
-        visitedChunks.add(XaeroSurfaceMap.pack(pcx, pcz));
-        // Xaero records a 9x9 chunk square around the player once per second.
-        if (--ticksUntilNextCapture <= 0) {
-            markCaptureFootprint(pcx, pcz);
-            ticksUntilNextCapture = CAPTURE_INTERVAL_TICKS;
-        }
-
         String error = scanError;
         if (error != null) {
             abort(error);
             return null;
         }
 
+        Vec3 pos = player.position();
+        double speedPerTick = speedBlocksPerSecond / 20.0;
+        int pcx = Math.floorDiv((int) Math.floor(pos.x), 16);
+        int pcz = Math.floorDiv((int) Math.floor(pos.z), 16);
+
         if (dwelling) {
-            return tickDwell(player, pos, speedPerTick);
+            return tickDwell(player, pos, speedPerTick, pcx, pcz);
         }
-
-        if (hasFlyTarget) {
-            if (markPoint && !markerActive) {
-                markerActive = SpiralWaypointMarker.setTarget(flyTargetChunkX * 16 + 8, flyTargetChunkZ * 16 + 8, (int) Math.round(altitude));
-            }
-            boolean arrived = reachTarget(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, speedPerTick);
-            if (arrived) {
-                startDwell(flyTargetChunkX, flyTargetChunkZ);
-            }
-            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        if (hasTarget) {
+            return tickTarget(player, pos, speedPerTick);
         }
+        return advanceSearch(player, pos, speedPerTick, pcx, pcz);
+    }
 
+    private PathingCommand advanceSearch(LocalPlayer player, Vec3 pos, double speedPerTick, int pcx, int pcz) {
         if (searchAwaitId < 0L) {
-            searchAwaitId = ++searchRequestSerial;
-            searchRequestId = searchAwaitId;
-            phase = "searching nearest unsearched chunk";
+            requestSearch(pcx, pcz);
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
         FillSnapshot current = snapshot;
         if (current == null || current.generation != generation || current.requestId != searchAwaitId) {
-            searchRequestId = searchAwaitId;
-            phase = "searching nearest unsearched chunk";
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        if (current.error != null) {
+            abort("Map fill stopped: " + current.error);
+            return null;
         }
         if (!current.found) {
             complete();
             return null;
         }
 
-        flyTargetChunkX = current.chunkX;
-        flyTargetChunkZ = current.chunkZ;
-        hasFlyTarget = true;
+        searchAwaitId = -1L;
+        targetChunkX = current.chunkX;
+        targetChunkZ = current.chunkZ;
+        targetDistanceChunks = current.distanceChunks;
+        hasTarget = true;
+        targetToken++;
+        targetStatus = null;
+        activeTargetPoll = new TargetPoll(targetToken, targetChunkX, targetChunkZ);
         if (markPoint) {
-            markerActive = SpiralWaypointMarker.setTarget(flyTargetChunkX * 16 + 8, flyTargetChunkZ * 16 + 8, (int) Math.round(altitude));
+            markerActive = SpiralWaypointMarker.setTarget(
+                    targetChunkX * 16 + 8, targetChunkZ * 16 + 8, (int) Math.round(altitude));
         }
-        phase = String.format(Locale.ROOT, "flying to nearest unsearched chunk (%d,%d), distance=%d chunks", flyTargetChunkX, flyTargetChunkZ, current.distanceChunks);
-        boolean arrived = reachTarget(player, pos, flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0, speedPerTick);
-        if (arrived) {
-            startDwell(flyTargetChunkX, flyTargetChunkZ);
+        phase = String.format(Locale.ROOT,
+                "flying to nearest enclosed unexplored chunk (%d,%d), distance=%.1f chunks",
+                targetChunkX, targetChunkZ, targetDistanceChunks);
+        return tickTarget(player, pos, speedPerTick);
+    }
+
+    private void requestSearch(int pcx, int pcz) {
+        long requestId = ++searchRequestSerial;
+        searchAwaitId = requestId;
+        pendingSearch = new SearchRequest(generation, requestId, pcx, pcz);
+        phase = "searching nearest unexplored chunk inside the known-map boundary";
+    }
+
+    private PathingCommand tickTarget(LocalPlayer player, Vec3 pos, double speedPerTick) {
+        TargetStatus status = targetStatus;
+        if (status != null && status.token == targetToken && status.mapped) {
+            hasTarget = false;
+            activeTargetPoll = null;
+            startDwell(player, pos, speedPerTick);
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        if (activeTargetPoll == null) {
+            activeTargetPoll = new TargetPoll(targetToken, targetChunkX, targetChunkZ);
+        }
+        if (markPoint && !markerActive) {
+            markerActive = SpiralWaypointMarker.setTarget(
+                    targetChunkX * 16 + 8, targetChunkZ * 16 + 8, (int) Math.round(altitude));
+        }
+        if (!manualMode) {
+            flyToward(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
         }
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
 
-    private void startDwell(int chunkX, int chunkZ) {
-        hasFlyTarget = false;
+    private void startDwell(LocalPlayer player, Vec3 pos, double speedPerTick) {
         dwelling = true;
-        dwellChunkX = chunkX;
-        dwellChunkZ = chunkZ;
-        dwellTicks = 0;
-        phase = String.format(Locale.ROOT, "docked at chunk (%d,%d), waiting 1s capture", chunkX, chunkZ);
+        dwellUntilNanos = System.nanoTime() + TARGET_SETTLE_NANOS;
+        phase = String.format(Locale.ROOT,
+                "target chunk (%d,%d) is mapped; holding 100 ms before the next search",
+                targetChunkX, targetChunkZ);
+        if (!manualMode) {
+            // Stop horizontal travel as soon as Xaero reports the target, then
+            // hover in place for the 100 ms settle delay.
+            player.setDeltaMovement(0.0, verticalVelocity(pos.y, speedPerTick), 0.0);
+        }
     }
 
-    private PathingCommand tickDwell(LocalPlayer player, Vec3 pos, double speedPerTick) {
-        int chunkX = dwellChunkX;
-        int chunkZ = dwellChunkZ;
-        if (manualMode) {
-            // Manual mode: do not touch velocity. If the player leaves the
-            // arrival circle, restart the docking wait.
-            double dx = chunkX * 16.0 + 8.0 - pos.x;
-            double dz = chunkZ * 16.0 + 8.0 - pos.z;
-            if (dx * dx + dz * dz > MANUAL_ARRIVAL_RADIUS * MANUAL_ARRIVAL_RADIUS) {
-                dwellTicks = 0;
-                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+    private PathingCommand tickDwell(LocalPlayer player, Vec3 pos, double speedPerTick, int pcx, int pcz) {
+        if (System.nanoTime() - dwellUntilNanos < 0L) {
+            if (!manualMode) {
+                player.setDeltaMovement(0.0, verticalVelocity(pos.y, speedPerTick), 0.0);
             }
-        } else {
-            // Dock: hold position (no horizontal velocity) for one capture interval.
-            double vy = verticalVelocity(pos.y, speedPerTick);
-            player.setDeltaMovement(0.0, vy, 0.0);
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
-        dwellTicks++;
-        if (dwellTicks >= CAPTURE_INTERVAL_TICKS) {
-            markCaptureFootprint(chunkX, chunkZ);
-            visitedChunks.add(XaeroSurfaceMap.pack(chunkX, chunkZ));
-            dwelling = false;
-            dwellTicks = 0;
-            clearMarker();
-            // Next search starts from the player's new position.
-            searchAwaitId = -1L;
-            phase = "nearest unsearched chunk search";
-        }
+        dwelling = false;
+        // The old target's X stays until a new target's X has been added.
+        requestSearch(pcx, pcz);
         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
     }
 
     /**
      * In automatic mode this flies the player to the point. In manual mode the
-     * player controls movement and is considered arrived once within a few
-     * blocks (horizontally) of the target chunk center.
-     */
-    private boolean reachTarget(LocalPlayer player, Vec3 pos, double targetX, double targetZ, double speedPerTick) {
-        if (!manualMode) {
-            return flyToward(player, pos, targetX, targetZ, speedPerTick);
-        }
-        double dx = targetX - pos.x;
-        double dz = targetZ - pos.z;
-        return dx * dx + dz * dz <= MANUAL_ARRIVAL_RADIUS * MANUAL_ARRIVAL_RADIUS;
-    }
-
-    private void clearMarker() {
-        if (markerActive) {
-            SpiralWaypointMarker.clear();
-            markerActive = false;
-        }
-    }
-
-    /**
-     * Marks the 9x9 chunk footprint Xaero captures around the player once per
-     * second. This is only an in-memory prediction used for decisions; it
-     * never writes or modifies Xaero's files.
-     */
-    private void markCaptureFootprint(int centerChunkX, int centerChunkZ) {
-        for (int dx = -CAPTURE_RADIUS_CHUNKS; dx <= CAPTURE_RADIUS_CHUNKS; dx++) {
-            for (int dz = -CAPTURE_RADIUS_CHUNKS; dz <= CAPTURE_RADIUS_CHUNKS; dz++) {
-                visitedChunks.add(XaeroSurfaceMap.pack(centerChunkX + dx, centerChunkZ + dz));
-            }
-        }
-    }
-
-    /**
-     * @return true when the tick's velocity reaches the requested point.
+     * player controls movement and no velocity or rotation is touched.
      */
     private boolean flyToward(LocalPlayer player, Vec3 pos, double targetX, double targetZ, double speedPerTick) {
         double dx = targetX - pos.x;
@@ -507,16 +428,26 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         player.setXRot((float) -Math.toDegrees(Math.atan2(vy, speedPerTick)));
     }
 
+    private void clearMarker() {
+        if (markerActive || markPoint) {
+            SpiralWaypointMarker.clear();
+            markerActive = false;
+        }
+    }
+
     private void abort(String message) {
         SpiralExploreResume.clear();
+        clearMarker();
         stop(true);
         logDirect(message);
     }
 
     private void complete() {
         SpiralExploreResume.clear();
+        clearMarker();
         stop(true);
-        logDirect(String.format(Locale.ROOT, "Auto map fill finished: no unsearched surface chunks remain in radius %d chunks.", outerRadiusChunks));
+        logDirect("Auto map fill finished: all chunks inside the known-map outer boundary are explored ("
+                + boundaryDescription + ").");
     }
 
     private void stop(boolean zeroVelocity) {
@@ -543,19 +474,29 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
             scanState = "ERROR " + scanError;
         } else if (s == null || s.generation != generation || s.requestId != searchAwaitId) {
             scanState = "waiting for nearest-gap search";
+        } else if (s.error != null) {
+            scanState = "ERROR " + s.error;
         } else if (!s.found) {
-            scanState = "no unsearched chunks remain";
+            scanState = "no enclosed unexplored chunks remain";
         } else {
-            scanState = String.format(Locale.ROOT, "nearestMissing=(%d,%d) distance=%d chunks", s.chunkX, s.chunkZ, s.distanceChunks);
+            scanState = String.format(Locale.ROOT,
+                    "nearestMissing=(%d,%d) distance=%.1f chunks", s.chunkX, s.chunkZ, s.distanceChunks);
         }
         String target = "(none)";
-        if (dwelling) {
-            target = String.format(Locale.ROOT, "docked at (%d,%d) chunk center; dwell %d/%d ticks", dwellChunkX, dwellChunkZ, dwellTicks, CAPTURE_INTERVAL_TICKS);
-        } else if (hasFlyTarget) {
-            target = String.format(Locale.ROOT, "chunk center=(%.0f, %.0f) block", flyTargetChunkX * 16.0 + 8.0, flyTargetChunkZ * 16.0 + 8.0);
+        TargetStatus status = targetStatus;
+        if (hasTarget) {
+            target = String.format(Locale.ROOT,
+                    "chunk (%d,%d), center=(%.0f,%.0f) block, distance=%.1f chunks, polledState=%s",
+                    targetChunkX, targetChunkZ, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0,
+                    targetDistanceChunks,
+                    status != null && status.token == targetToken ? (status.mapped ? "mapped" : "not mapped") : "waiting");
+        } else if (dwelling) {
+            target = String.format(Locale.ROOT, "settling at mapped chunk (%d,%d) for 100 ms", targetChunkX, targetChunkZ);
         }
-        return String.format(Locale.ROOT, "Auto map fill: phase=%s, %s, target=%s, visitedOverlay=%d, capture=9x9 chunks per %d ticks, radius=%d chunks, Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s, XaeroFolder=%s",
-                phase, scanState, target, visitedChunks.size(), CAPTURE_INTERVAL_TICKS, outerRadiusChunks, altitude, speedBlocksPerSecond, manualMode, markPoint, mapDirectory);
+        return String.format(Locale.ROOT,
+                "Auto map fill: phase=%s, %s, target=%s, boundary=[%s], Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s, targetPoll=500 ms, settle=100 ms, XaeroFolder=%s",
+                phase, scanState, target, boundaryDescription, altitude, speedBlocksPerSecond,
+                manualMode, markPoint, mapDirectory);
     }
 
     private static double clamp(double value, double min, double max) {
@@ -590,16 +531,53 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         return "Xaero Auto Map Fill";
     }
 
+    private static final class SearchRequest {
+        final int generation;
+        final long id;
+        final int playerChunkX;
+        final int playerChunkZ;
+
+        SearchRequest(int generation, long id, int playerChunkX, int playerChunkZ) {
+            this.generation = generation;
+            this.id = id;
+            this.playerChunkX = playerChunkX;
+            this.playerChunkZ = playerChunkZ;
+        }
+    }
+
+    private static final class TargetPoll {
+        final long token;
+        final int chunkX;
+        final int chunkZ;
+
+        TargetPoll(long token, int chunkX, int chunkZ) {
+            this.token = token;
+            this.chunkX = chunkX;
+            this.chunkZ = chunkZ;
+        }
+    }
+
+    private static final class TargetStatus {
+        final long token;
+        final boolean mapped;
+
+        TargetStatus(long token, boolean mapped) {
+            this.token = token;
+            this.mapped = mapped;
+        }
+    }
+
     private static final class FillSnapshot {
         final int generation;
         final long requestId;
         final boolean found;
         final int chunkX;
         final int chunkZ;
-        final int distanceChunks;
+        final double distanceChunks;
         final String error;
 
-        FillSnapshot(int generation, long requestId, boolean found, int chunkX, int chunkZ, int distanceChunks, String error) {
+        FillSnapshot(int generation, long requestId, boolean found, int chunkX, int chunkZ,
+                     double distanceChunks, String error) {
             this.generation = generation;
             this.requestId = requestId;
             this.found = found;

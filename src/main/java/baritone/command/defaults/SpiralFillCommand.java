@@ -31,10 +31,9 @@ import java.util.Locale;
 import java.util.stream.Stream;
 
 /**
- * Fill holes in the Xaero surface map: each time, search outward from the
- * player's current chunk for the nearest unsearched chunk inside
- * [-R, R]^2, fly directly to its center, dock there for one second, then
- * search again from the player's new position.
+ * Fill holes inside the outer boundary of the known Xaero surface map. The
+ * boundary is detected automatically; there is no radius parameter. Each time,
+ * fly to the nearest enclosed unexplored chunk and poll it every 500 ms.
  */
 public class SpiralFillCommand extends Command {
 
@@ -50,7 +49,7 @@ public class SpiralFillCommand extends Command {
 
     @Override
     public void execute(String label, IArgConsumer args) throws CommandException {
-        args.requireMax(5);
+        args.requireMax(4);
         if (args.hasAny() && args.peekString().equalsIgnoreCase("stop")) {
             args.requireExactly(1);
             baritone.getPathingBehavior().cancelEverything();
@@ -63,10 +62,10 @@ public class SpiralFillCommand extends Command {
             return;
         }
 
-        args.requireMin(1);
-        double outerChunks = args.getAs(Double.class);
         double altitude = Double.NaN;
         double speed = DEFAULT_SPEED_BLOCKS_PER_SECOND;
+        boolean manualMode = false;
+        boolean markPoint = false;
 
         if (args.hasAny()) {
             altitude = args.getAs(Double.class);
@@ -74,8 +73,6 @@ public class SpiralFillCommand extends Command {
         if (args.hasAny()) {
             speed = args.getAs(Double.class);
         }
-        boolean manualMode = false;
-        boolean markPoint = false;
         if (args.hasAny()) {
             manualMode = CommandBools.parse(args);
         }
@@ -94,21 +91,17 @@ public class SpiralFillCommand extends Command {
         if (Double.isNaN(altitude)) {
             altitude = player.position().y;
         }
-        String validationError = SpiralFillProcess.validate(outerChunks, altitude, speed);
+        String validationError = SpiralFillProcess.validate(altitude, speed);
         if (validationError != null) {
             throw new CommandInvalidStateException(validationError);
         }
 
-        int requestedOuter = (int) Math.rint(outerChunks);
-        long side = (long) requestedOuter * 2L + 1L;
-        long total = side * side;
-
         baritone.getPathingBehavior().cancelEverything();
-        fill.start(requestedOuter, altitude, speed, manualMode, markPoint, ctx.minecraft().gameDirectory.toPath());
+        fill.start(altitude, speed, manualMode, markPoint, ctx.minecraft().gameDirectory.toPath());
         logDirect(String.format(
                 Locale.ROOT,
-                "Auto map fill started: nearest-gap search inside radius=%d chunks (%d chunks), Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. Each time it finds the nearest unsearched chunk to the player, goes to its center and docks there for 1 second. Use #stop to stop or #mapfill status to check.",
-                requestedOuter, total, altitude, speed, manualMode, markPoint
+                "Auto map fill started: boundary is detected automatically from the known Xaero surface map; only enclosed unexplored chunks are filled. Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. Each target is polled every 500 ms; after it becomes mapped the bot waits 100 ms, then searches again from its new position. Use #stop to stop or #mapfill status to check.",
+                altitude, speed, manualMode, markPoint
         ));
     }
 
@@ -123,28 +116,29 @@ public class SpiralFillCommand extends Command {
 
     @Override
     public String getShortDesc() {
-        return "Fill the nearest unsearched map chunk, repeating from the player's position";
+        return "Fill enclosed unexplored chunks inside the known Xaero map boundary";
     }
 
     @Override
     public List<String> getLongDesc() {
         return Arrays.asList(
-                "Reads Xaero World Map surface files in a background thread and flies to chunks that have no saved surface data.",
-                "Each time it needs a target, it searches outward from the player's current chunk in expanding Chebyshev rings over the square [-outerRadius, +outerRadius] and picks the nearest unsearched chunk (ties broken by Euclidean distance).",
-                "The bot flies directly to that chunk center (cx*16+8, cz*16+8), docks there for about one second so Xaero's centered 9x9 capture happens, then searches again from the player's new position.",
-                "This is a simple hole-filling mode intended to patch gaps inside an already explored area (for example after the outline sweep).",
+                "Reads Xaero World Map surface files in a background thread and automatically derives the boundary from the known map's outer contour; there is no radius argument.",
+                "Only unmapped chunks enclosed by known chunks are targets. Unexplored areas outside the known map boundary are never selected, and no movement command is issued for them.",
+                "Each time, the nearest remaining enclosed unexplored chunk to the player is chosen. With manual=false the bot flies directly to that chunk center (cx*16+8, cz*16+8); with manual=true it does not control movement.",
+                "The target chunk is checked against Xaero's files every 500 ms. When it is mapped, the bot holds for 100 ms, then picks the nearest remaining gap from its new position.",
+                "markPoint=true shows the current target as X. When the target changes, the new X waypoint is added first and the previous X waypoint is then removed.",
+                "The task ends when no enclosed unexplored chunks remain inside the detected boundary.",
                 "",
                 "Usage:",
-                "> mapfill <outerRadiusChunks> [altitude] [speedBlocksPerSecond] [manual] [markPoint]",
+                "> mapfill [altitude] [speedBlocksPerSecond] [manual] [markPoint]",
                 "> mapfill status",
                 "> mapfill stop",
                 "",
                 "Also available as: fillmap, autofill, spiralfill.",
-                "outerRadiusChunks must be a positive whole number of chunks (1 chunk = 16 blocks).",
-                "Defaults: altitude=current Y, speed=4 blocks/second.",
-                "manual=true: the bot does not take over movement; you fly, and a target counts as reached when you are within 4 blocks horizontally of its chunk center (stay in that circle for the 1 second docking).",
+                "Defaults: altitude=current Y, speed=4 blocks/second, manual=false, markPoint=false.",
+                "manual=true: the bot does not take over movement; you fly to the current target while it still polls and advances.",
                 "markPoint=true: the current target's chunk center is shown on Xaero's map as a light-grey waypoint named X. The old waypoint is removed when the target changes.",
-                "Requires Xaero's World Map to be installed and creative flight permission (mayFly)."
+                "Requires Xaero's World Map to be installed and, when manual=false, creative flight permission (mayFly)."
         );
     }
 }

@@ -30,6 +30,8 @@ import java.util.HashSet;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -51,6 +53,7 @@ final class XaeroSurfaceMap {
     private static final int TILE_CHUNKS_PER_REGION = 8;
     private static final int TILES_PER_TILE_CHUNK = 4;
     private static final int PIXELS_PER_TILE = 256;
+    private static final Pattern REGION_FILE = Pattern.compile("(-?\\d+)_(-?\\d+)\\.zip");
 
     private final Path directory;
     private final Map<Long, RegionEntry> cache = new HashMap<>();
@@ -75,6 +78,36 @@ final class XaeroSurfaceMap {
      */
     void beginScan() {
         scanCycle++;
+    }
+
+    /**
+     * Reads every surface-map region in this folder and returns all chunks that
+     * have saved surface data. This is used once per map-fill task to derive the
+     * outer boundary of the known map; it never reads cave layers or cache files.
+     */
+    Set<Long> collectKnownChunks() throws IOException {
+        Set<Long> known = new HashSet<>();
+        try (Stream<Path> files = Files.list(directory)) {
+            for (Path file : (Iterable<Path>) files::iterator) {
+                if (!Files.isRegularFile(file)) {
+                    continue;
+                }
+                Matcher matcher = REGION_FILE.matcher(file.getFileName().toString());
+                if (!matcher.matches()) {
+                    continue;
+                }
+                int regionX;
+                int regionZ;
+                try {
+                    regionX = Integer.parseInt(matcher.group(1));
+                    regionZ = Integer.parseInt(matcher.group(2));
+                } catch (NumberFormatException e) {
+                    continue;
+                }
+                known.addAll(readRegion(file, regionX, regionZ));
+            }
+        }
+        return known;
     }
 
     static Path locateCurrent(Path gameDirectory) throws Exception {
