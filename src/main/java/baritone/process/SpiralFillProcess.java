@@ -37,12 +37,14 @@ import java.util.Set;
  * {@link MapFillPlanner}, and publishes it. Execution only walks that fixed
  * table: there is no route recomputation while flying.
  * <p>
- * The current target chunk is checked through Xaero's files every 50 ms. As
- * soon as surface data exists for it, execution switches immediately to the next
- * table entry (or completes after the last one). The 100 ms hold from the
- * previous map-fill version is no longer used. With markPoint enabled, the
- * current target is the single light-grey "X" waypoint; a new target's X is
- * added before the previous target's X is removed.
+ * While approaching the current target, its chunk is checked through Xaero's
+ * files every 50 ms. If surface data appears before arrival, execution switches
+ * immediately to the next table entry. Arrival at the chunk centre is an
+ * independent completion condition: Xaero polling for that target stops, the
+ * bot holds for 50 ms, and then advances. Auto mode treats horizontal distance
+ * {@code <= 0.5} blocks as arrived; manual mode uses {@code <= 2} blocks. With
+ * markPoint enabled, the current target is the single light-grey "X" waypoint;
+ * a new target's X is added before the previous target's X is removed.
  */
 public final class SpiralFillProcess implements IBaritoneProcess, Helper {
 
@@ -51,6 +53,10 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
     private static final double MAX_SPEED = 20.0;
     /** How often the worker re-reads Xaero's region metadata for the target chunk. */
     private static final long TARGET_POLL_INTERVAL_NANOS = 50_000_000L;
+    /** One client tick at the normal 20 TPS rate, i.e. about 50 ms. */
+    private static final int ARRIVAL_HOLD_TICKS = 1;
+    private static final double AUTO_ARRIVAL_TOLERANCE_BLOCKS = 0.5;
+    private static final double MANUAL_ARRIVAL_TOLERANCE_BLOCKS = 2.0;
     private static final long WORKER_IDLE_SLEEP_MS = 5L;
     /** Ticks to wait for the server to sync creative-flight permission after a world join/resume. */
     private static final int MAYFLY_GRACE_TICKS = 200;
@@ -85,6 +91,8 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
     private int targetChunkZ;
     private int mayFlyWaitTicks;
     private boolean markerActive;
+    private boolean arrivalHoldActive;
+    private int arrivalHoldTicksRemaining;
     private Thread scannerThread;
 
     public SpiralFillProcess(IBaritone baritone) {
@@ -128,6 +136,8 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         this.targetChunkZ = 0;
         this.mayFlyWaitTicks = 0;
         this.markerActive = false;
+        this.arrivalHoldActive = false;
+        this.arrivalHoldTicksRemaining = 0;
 
         LocalPlayer player = baritone.getPlayerContext().player();
         int startChunkX = 0;
@@ -311,7 +321,7 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
                 ? " Search ended early because l/2 > max(a,b)."
                 : "";
         logDirect(String.format(Locale.ROOT,
-                "Auto map fill target table ready: %d targets (enclosed missing at task start=%d, extents horizontal b=%d, vertical a=%d, max(a,b)=%d).%s The table is fixed and will be executed in order. Each target is checked every 50 ms; switching is immediate once mapped.",
+                "Auto map fill target table ready: %d targets (enclosed missing at task start=%d, extents horizontal b=%d, vertical a=%d, max(a,b)=%d).%s The table is fixed and will be executed in order. While approaching, each target is checked every 50 ms; if mapped, switching is immediate. Otherwise arriving at the chunk centre (auto <=0.5 blocks, manual <=2 blocks) stops checking that target, holds 50 ms, then advances.",
                 planSize, plan.initialMissingChunks, plan.horizontalExtent, plan.verticalExtent, plan.maxExtent, limit));
         if (planSize == 0) {
             complete();
@@ -328,6 +338,8 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         hasTarget = true;
         targetToken++;
         targetStatus = null;
+        arrivalHoldActive = false;
+        arrivalHoldTicksRemaining = 0;
         activeTargetPoll = new TargetPoll(targetToken, targetChunkX, targetChunkZ);
         if (markPoint) {
             markerActive = SpiralWaypointMarker.setTarget(
@@ -338,29 +350,88 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
     }
 
     private PathingCommand tickTarget(LocalPlayer player, Vec3 pos, double speedPerTick) {
-        TargetStatus status = targetStatus;
-        if (status != null && status.token == targetToken && status.mapped) {
-            // No settle delay: advance and start flying toward the next table
-            // entry in this same tick.
-            int nextIndex = targetIndex + 1;
-            if (nextIndex >= planSize) {
-                complete();
-                return null;
+        while (true) {
+            if (arrivalHoldActive) {
+                // Polling for this target is stopped at arrival. Stay at the
+                // centre (auto mode) and ignore any late Xaero result until the
+                // independent 50 ms arrival hold has elapsed.
+                if (!manualMode) {
+                    holdPosition(player, player.position(), speedPerTick);
+                }
+                arrivalHoldTicksRemaining--;
+                if (arrivalHoldTicksRemaining > 0) {
+                    return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+                }
+                arrivalHoldActive = false;
+                if (!advanceTarget()) {
+                    return null;
+                }
+                pos = player.position();
+                continue;
             }
-            startTarget(nextIndex);
-            return tickTarget(player, pos, speedPerTick);
+
+            TargetStatus status = targetStatus;
+            if (status != null && status.token == targetToken && status.mapped) {
+                // Early Xaero detection still wins while approaching: advance
+                // without visiting the centre or entering the arrival hold.
+                if (!advanceTarget()) {
+                    return null;
+                }
+                pos = player.position();
+                continue;
+            }
+            if (hasArrivedAtTarget(pos)) {
+                beginArrivalHold(player, pos, speedPerTick);
+                return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+            }
+            if (activeTargetPoll == null) {
+                activeTargetPoll = new TargetPoll(targetToken, targetChunkX, targetChunkZ);
+            }
+            if (markPoint && !markerActive) {
+                markerActive = SpiralWaypointMarker.setTarget(
+                        targetChunkX * 16 + 8, targetChunkZ * 16 + 8, (int) Math.round(altitude));
+            }
+            if (!manualMode) {
+                flyToward(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
+            }
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
-        if (activeTargetPoll == null) {
-            activeTargetPoll = new TargetPoll(targetToken, targetChunkX, targetChunkZ);
+    }
+
+    private boolean advanceTarget() {
+        int nextIndex = targetIndex + 1;
+        if (nextIndex >= planSize) {
+            complete();
+            return false;
         }
-        if (markPoint && !markerActive) {
-            markerActive = SpiralWaypointMarker.setTarget(
-                    targetChunkX * 16 + 8, targetChunkZ * 16 + 8, (int) Math.round(altitude));
-        }
+        startTarget(nextIndex);
+        return true;
+    }
+
+    private boolean hasArrivedAtTarget(Vec3 pos) {
+        double targetX = targetChunkX * 16.0 + 8.0;
+        double targetZ = targetChunkZ * 16.0 + 8.0;
+        double tolerance = manualMode ? MANUAL_ARRIVAL_TOLERANCE_BLOCKS : AUTO_ARRIVAL_TOLERANCE_BLOCKS;
+        return Math.hypot(targetX - pos.x, targetZ - pos.z) <= tolerance;
+    }
+
+    private void beginArrivalHold(LocalPlayer player, Vec3 pos, double speedPerTick) {
+        arrivalHoldActive = true;
+        arrivalHoldTicksRemaining = ARRIVAL_HOLD_TICKS;
+        // Arrival is a completion condition by itself. Do not keep consulting
+        // Xaero while the current target is being held.
+        activeTargetPoll = null;
         if (!manualMode) {
-            flyToward(player, pos, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0, speedPerTick);
+            holdPosition(player, pos, speedPerTick);
         }
-        return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        phase = String.format(Locale.ROOT,
+                "arrived at target %d/%d chunk (%d,%d); holding 50 ms before advancing",
+                targetIndex + 1, planSize, targetChunkX, targetChunkZ);
+    }
+
+    /** Stops horizontal movement for the arrival hold while maintaining altitude. */
+    private void holdPosition(LocalPlayer player, Vec3 pos, double speedPerTick) {
+        player.setDeltaMovement(0.0, verticalVelocity(pos.y, speedPerTick), 0.0);
     }
 
     /**
@@ -418,7 +489,7 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         clearMarker();
         stop(true);
         logDirect(String.format(Locale.ROOT,
-                "Auto map fill finished: all targets in the fixed table are mapped (table=%d, boundary=[%s]).",
+                "Auto map fill finished: all targets in the fixed table are complete (mapped before arrival or reached and held 50 ms; table=%d, boundary=[%s]).",
                 planSize, boundaryDescription));
     }
 
@@ -462,11 +533,16 @@ public final class SpiralFillProcess implements IBaritoneProcess, Helper {
         String target = "(none)";
         TargetStatus status = targetStatus;
         if (hasTarget) {
+            double remainingMs = arrivalHoldActive ? arrivalHoldTicksRemaining * 50.0 : 0.0;
+            String pollState = arrivalHoldActive
+                    ? "stopped after arrival"
+                    : (status != null && status.token == targetToken ? (status.mapped ? "mapped" : "not mapped") : "waiting");
+            double tolerance = manualMode ? MANUAL_ARRIVAL_TOLERANCE_BLOCKS : AUTO_ARRIVAL_TOLERANCE_BLOCKS;
             target = String.format(Locale.ROOT,
-                    "chunk (%d,%d), center=(%.0f,%.0f) block, index=%d/%d, polledState=%s",
+                    "chunk (%d,%d), center=(%.0f,%.0f) block, index=%d/%d, polledState=%s, arrivalHold=%s, holdRemainingMs=%.1f, arrivalTolerance=%.1f blocks",
                     targetChunkX, targetChunkZ, targetChunkX * 16.0 + 8.0, targetChunkZ * 16.0 + 8.0,
                     targetIndex + 1, planSize,
-                    status != null && status.token == targetToken ? (status.mapped ? "mapped" : "not mapped") : "waiting");
+                    pollState, arrivalHoldActive ? "active" : "inactive", remainingMs, tolerance);
         }
         return String.format(Locale.ROOT,
                 "Auto map fill: phase=%s, targetTable=%d, target=%s, boundary=[%s], Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s, targetPoll=50 ms, tableFixed=true, planning=once, XaeroFolder=%s",
