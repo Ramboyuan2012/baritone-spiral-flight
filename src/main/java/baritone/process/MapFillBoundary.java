@@ -17,7 +17,6 @@
 
 package baritone.process;
 
-import java.io.IOException;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Locale;
@@ -33,9 +32,9 @@ import java.util.Set;
  * outside stays outside and is never selected. Smaller holes inside the known
  * map are the fill targets.
  * <p>
- * The initial unknown set is kept as a bitmap. On each search, chunks that
- * Xaero has since saved are removed from it; no new unknown chunks are added,
- * so the boundary detected when the task starts stays fixed for that task.
+ * The initial unknown set is kept as a bitmap. The task-start planner works on
+ * a copy of it to build the ordered target table; this object itself stays a
+ * snapshot of the map at the moment the task started.
  */
 final class MapFillBoundary {
 
@@ -148,65 +147,15 @@ final class MapFillBoundary {
         }
     }
 
-    int remainingMissing() {
-        return missing.cardinality();
+    BitSet copyMissing() {
+        return (BitSet) missing.clone();
     }
 
     String describe() {
         return String.format(Locale.ROOT,
-                "known map chunkX=%d..%d chunkZ=%d..%d, known chunks=%d, enclosed missing at task start=%d, remaining=%d",
+                "known map chunkX=%d..%d chunkZ=%d..%d, known chunks=%d, enclosed missing at task start=%d",
                 minChunkX, minChunkX + width - 1, minChunkZ, minChunkZ + height - 1,
-                knownChunks, initialMissingChunks, remainingMissing());
-    }
-
-    /**
-     * Removes chunks that Xaero has now saved and picks the Euclidean-nearest
-     * remaining chunk. Only the initial enclosed gap set is iterated, so a chunk
-     * outside the map boundary can never become a movement target.
-     */
-    Nearest findNearest(XaeroSurfaceMap map, int playerChunkX, int playerChunkZ) throws IOException {
-        int bestX = 0;
-        int bestZ = 0;
-        boolean found = false;
-        double bestSquared = Double.POSITIVE_INFINITY;
-        int index = missing.nextSetBit(0);
-        while (index >= 0) {
-            int x = minChunkX + index % width;
-            int z = minChunkZ + index / width;
-            if (map.isMapped(x, z)) {
-                missing.clear(index);
-            } else {
-                double dx = (double) x - playerChunkX;
-                double dz = (double) z - playerChunkZ;
-                double squared = dx * dx + dz * dz;
-                if (!found || squared < bestSquared
-                        || (squared == bestSquared && (z < bestZ || (z == bestZ && x < bestX)))) {
-                    bestSquared = squared;
-                    bestX = x;
-                    bestZ = z;
-                    found = true;
-                }
-            }
-            index = missing.nextSetBit(index + 1);
-        }
-        if (!found) {
-            return null;
-        }
-        return new Nearest(bestX, bestZ, Math.sqrt(bestSquared), remainingMissing());
-    }
-
-    static final class Nearest {
-        final int chunkX;
-        final int chunkZ;
-        final double distanceChunks;
-        final int remainingMissing;
-
-        Nearest(int chunkX, int chunkZ, double distanceChunks, int remainingMissing) {
-            this.chunkX = chunkX;
-            this.chunkZ = chunkZ;
-            this.distanceChunks = distanceChunks;
-            this.remainingMissing = remainingMissing;
-        }
+                knownChunks, initialMissingChunks);
     }
 
     static final class BuildResult {

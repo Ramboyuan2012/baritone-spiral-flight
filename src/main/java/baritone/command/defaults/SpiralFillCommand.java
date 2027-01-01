@@ -32,8 +32,9 @@ import java.util.stream.Stream;
 
 /**
  * Fill holes inside the outer boundary of the known Xaero surface map. The
- * boundary is detected automatically; there is no radius parameter. Each time,
- * fly to the nearest enclosed unexplored chunk and poll it every 500 ms.
+ * boundary is detected automatically and a fixed nearest-neighbour target table
+ * is planned once at task start; execution walks that table and checks the
+ * current target every 50 ms.
  */
 public class SpiralFillCommand extends Command {
 
@@ -100,7 +101,7 @@ public class SpiralFillCommand extends Command {
         fill.start(altitude, speed, manualMode, markPoint, ctx.minecraft().gameDirectory.toPath());
         logDirect(String.format(
                 Locale.ROOT,
-                "Auto map fill started: boundary is detected automatically from the known Xaero surface map; only enclosed unexplored chunks are filled. Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. Each target is polled every 500 ms; after it becomes mapped the bot waits 100 ms, then searches again from its new position. Use #stop to stop or #mapfill status to check.",
+                "Auto map fill started: scanning the known Xaero surface map once to build a fixed nearest-neighbour target table; only enclosed unexplored chunks are included. Y=%.2f, speed=%.2f blocks/s, manual=%s, markPoint=%s. The table is executed in order; each current target is checked every 50 ms and switching is immediate once it is mapped. Use #stop to stop or #mapfill status to check.",
                 altitude, speed, manualMode, markPoint
         ));
     }
@@ -116,18 +117,20 @@ public class SpiralFillCommand extends Command {
 
     @Override
     public String getShortDesc() {
-        return "Fill enclosed unexplored chunks inside the known Xaero map boundary";
+        return "Build and execute a nearest-neighbour table of enclosed unexplored chunks";
     }
 
     @Override
     public List<String> getLongDesc() {
         return Arrays.asList(
-                "Reads Xaero World Map surface files in a background thread and automatically derives the boundary from the known map's outer contour; there is no radius argument.",
-                "Only unmapped chunks enclosed by known chunks are targets. Unexplored areas outside the known map boundary are never selected, and no movement command is issued for them.",
-                "Each time, the nearest remaining enclosed unexplored chunk to the player is chosen. With manual=false the bot flies directly to that chunk center (cx*16+8, cz*16+8); with manual=true it does not control movement.",
-                "The target chunk is checked against Xaero's files every 500 ms. When it is mapped, the bot holds for 100 ms, then picks the nearest remaining gap from its new position.",
+                "At task start, reads Xaero World Map surface files once, automatically derives the known map's outer boundary, and plans the complete ordered target table in a background thread. There is no radius argument.",
+                "The first target is the nearest enclosed unexplored chunk to the player; each following target is the nearest remaining enclosed unexplored chunk to the previous target. Already-listed chunks are excluded from later searches.",
+                "Each nearest-target search uses an expanding square centred on the current chunk: initial side 3 chunks, then 5, 7, ... (one chunk added on every side). The search stops at the first newly added ring that contains candidates and picks the smallest Euclidean chunk distance, rounded to two decimals; ties use lower Z then lower X.",
+                "Only boundary-internal unknown chunks are candidates. After a ring has no candidates the search stops when l/2 > max(a,b), where a is the known map's vertical chunk extent and b its horizontal chunk extent.",
+                "Execution follows the fixed table in order. With manual=false the bot flies to the current target center (cx*16+8, cz*16+8); with manual=true it does not control movement. There is no route recomputation during execution.",
+                "The current target is checked against Xaero's files every 50 ms. As soon as it is mapped, execution switches immediately to the next table entry, including skipping entries already mapped earlier; the task ends after the last target is mapped.",
                 "markPoint=true shows the current target as X. When the target changes, the new X waypoint is added first and the previous X waypoint is then removed.",
-                "The task ends when no enclosed unexplored chunks remain inside the detected boundary.",
+                "The table itself finishes when the expanding-square search reaches the l/2 > max(a,b) limit; execution ends when the final planned target is mapped.",
                 "",
                 "Usage:",
                 "> mapfill [altitude] [speedBlocksPerSecond] [manual] [markPoint]",
@@ -136,8 +139,8 @@ public class SpiralFillCommand extends Command {
                 "",
                 "Also available as: fillmap, autofill, spiralfill.",
                 "Defaults: altitude=current Y, speed=4 blocks/second, manual=false, markPoint=false.",
-                "manual=true: the bot does not take over movement; you fly to the current target while it still polls and advances.",
-                "markPoint=true: the current target's chunk center is shown on Xaero's map as a light-grey waypoint named X. The old waypoint is removed when the target changes.",
+                "manual=true: the bot does not take over movement; you fly to the current target while the fixed table still advances as targets become mapped.",
+                "markPoint=true: the current target's chunk center is shown on Xaero's map as a light-grey waypoint named X. The new X is added before the old X is removed when the target changes.",
                 "Requires Xaero's World Map to be installed and, when manual=false, creative flight permission (mayFly)."
         );
     }
